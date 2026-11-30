@@ -145,6 +145,12 @@ function fmtFreqShort(hz) {
   return String(f);
 }
 
+// Signed 0.1 dB readout that never shows "-0.0"
+function fmtSignedDb(v) {
+  const r = Math.round((Number(v) || 0) * 10) / 10 || 0;
+  return r > 0 ? `+${r.toFixed(1)}` : r.toFixed(1);
+}
+
 function fmtAttackMs(v) {
   if (v < 10) return v.toFixed(1);
   if (v >= 10000) return "10k";
@@ -295,7 +301,8 @@ export function createPreampsView(container, store) {
       if (ev.key === "Escape") {
         ev.preventDefault();
         dismiss();
-      } else if (ev.key === "Enter") {
+      } else if (ev.key === "Enter" && ev.target === input) {
+        // Only the text field commits on Enter (Enter on CANCEL must cancel, not save)
         ev.preventDefault();
         commit();
       }
@@ -527,6 +534,7 @@ export function createPreampsView(container, store) {
       muteAtMin: false,
       unit: "dB",
       defaultValue: store.getVal(gainPath, 0),
+      resetValue: 0,
       wheelStep: 1,
       fineWheelStep: 1,
       onChange: (v) => store.setParam(gainPath, Math.round(v)),
@@ -541,6 +549,7 @@ export function createPreampsView(container, store) {
         unit: "dB",
         compact: true,
         defaultValue: store.getVal(trimPath, 0),
+        resetValue: 0,
         wheelStep: 1,
         onChange: (v) => store.setParam(trimPath, Math.round(v)),
       });
@@ -663,6 +672,18 @@ export function createPreampsView(container, store) {
   function buildDspSection() {
     dspBindings.clear();
     dspPanel.innerHTML = "";
+    refreshPresetDropdowns = null;
+    grBarEl = null;
+    grValEl = null;
+
+    // Correct the selected channel for the connected device's topology BEFORE resolving its path,
+    // otherwise switching to a device with fewer inputs leaves the DSP panel permanently blank.
+    const topo = store.getDeviceTopology();
+    const dspChannels = topo.inputChannels;
+    if (!dspChannels.some((c) => c.index === selectedDspCh)) {
+      selectedDspCh = dspChannels[0]?.index ?? 0;
+    }
+
     const chPath = getChannelPath(selectedDspCh);
     if (!chPath) return;
 
@@ -675,12 +696,6 @@ export function createPreampsView(container, store) {
 
     const dspEditable = (eqBypsPath && store.isEditable(eqBypsPath)) || (compBypsPath && store.isEditable(compBypsPath));
     const srLabel = store.getOptionLabel(store.paths.sampleRate, "192kHz");
-
-    const topo = store.getDeviceTopology();
-    const dspChannels = topo.inputChannels;
-    if (!dspChannels.some((c) => c.index === selectedDspCh)) {
-      selectedDspCh = dspChannels[0]?.index ?? 0;
-    }
 
     const eqNode = store.getNode(eqPath);
     const bandRefs = [];
@@ -957,6 +972,7 @@ export function createPreampsView(container, store) {
     const kEqFreq = createKnob(dspPanel.querySelector("#pEqFreq"), {
       min: 20, max: 20000, muteAtMin: false, compact: true, logScale: true,
       defaultValue: curBand() ? store.getVal(curBand().f, 1000) : 1000,
+      resetValue: () => (EQ_DEFAULT_BANDS[selectedEqBand] || EQ_DEFAULT_BANDS[1]).f,
       formatValue: fmtFreqShort,
       onChange: (v) => {
         const b = curBand();
@@ -971,7 +987,11 @@ export function createPreampsView(container, store) {
       min: -12, max: 12, centerZero: true, muteAtMin: false, compact: true,
       roundOnSettle: false, decimals: 1, wheelStep: 1, fineWheelStep: 0.1,
       defaultValue: curBand() ? store.getVal(curBand().g, 0) : 0,
-      formatValue: (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)),
+      resetValue: 0,
+      formatValue: (v) => {
+        const r = Math.round(v * 10) / 10 || 0; // avoid "-0.0"
+        return r > 0 ? `+${r.toFixed(1)}` : r.toFixed(1);
+      },
       onChange: (v) => {
         const b = curBand();
         if (b && dspEditable) {
@@ -985,6 +1005,7 @@ export function createPreampsView(container, store) {
       min: 0.5, max: 12, muteAtMin: false, compact: true, logScale: true,
       roundOnSettle: false, decimals: 1, wheelStep: 0.2, fineWheelStep: 0.1,
       defaultValue: curBand() ? store.getVal(curBand().q, 1) : 1,
+      resetValue: () => (EQ_DEFAULT_BANDS[selectedEqBand] || EQ_DEFAULT_BANDS[1]).q,
       onChange: (v) => {
         const b = curBand();
         if (b && dspEditable) {
@@ -1101,15 +1122,13 @@ export function createPreampsView(container, store) {
 
         const metaEl = dspPanel.querySelector(`#peqTileMeta${i}`);
         if (metaEl) {
-          const gStr = bs.gain > 0 ? `+${bs.gain.toFixed(1)}` : bs.gain.toFixed(1);
-          metaEl.textContent = bs.type === 11 ? "OFF" : `${fmtFreqShort(bs.freq)} · ${gStr}`;
+          metaEl.textContent = bs.type === 11 ? "OFF" : `${fmtFreqShort(bs.freq)} · ${fmtSignedDb(bs.gain)}`;
         }
       });
 
       const sb = bStates[selectedEqBand];
       if (sb) {
-        const gStr = sb.gain > 0 ? `+${sb.gain.toFixed(1)}` : sb.gain.toFixed(1);
-        eqReadout.textContent = `B${selectedEqBand + 1} · ${fmtFreqShort(sb.freq)}Hz · ${gStr}dB · Q${sb.q.toFixed(1)}`;
+        eqReadout.textContent = `B${selectedEqBand + 1} · ${fmtFreqShort(sb.freq)}Hz · ${fmtSignedDb(sb.gain)}dB · Q${sb.q.toFixed(1)}`;
       }
       if (selEqPreset) {
         const eqMatches = (bands) =>
@@ -1160,6 +1179,10 @@ export function createPreampsView(container, store) {
     }
 
     function selectEqBand(idx) {
+      // Cancel any pending wheel-settle timer so the old band never writes into the newly selected band
+      kEqFreq.cancelInteraction();
+      kEqGain.cancelInteraction();
+      kEqQ.cancelInteraction();
       selectedEqBand = idx;
       syncSelectedEqBand();
     }
@@ -1218,6 +1241,9 @@ export function createPreampsView(container, store) {
         if (b.g) store.setParam(b.g, pb.g);
         if (b.q) store.setParam(b.q, pb.q);
       });
+      // Each setParam redraws synchronously and may re-match a look-alike preset mid-write;
+      // re-assert the user's explicit choice so the dropdown and DEL always target it.
+      chosenEqPresetId = preset.id;
       syncSelectedEqBand();
     });
 
@@ -1225,6 +1251,7 @@ export function createPreampsView(container, store) {
 
     btnEqDelCustom?.addEventListener("click", () => {
       if (!dspEditable || !chosenEqPresetId) return;
+      if (!getCustomEqPresets().some((p) => p.id === chosenEqPresetId)) return;
       const next = getCustomEqPresets().filter((p) => p.id !== chosenEqPresetId);
       chosenEqPresetId = "";
       store.saveUiPref("customEqPresets", next);
@@ -1358,7 +1385,7 @@ export function createPreampsView(container, store) {
     }
 
     const compKnobSpecs = [
-      { name: "Threshold", label: "THRESH", sub: "DB", min: -60, max: 0, wheelStep: 1, defaultVal: 0 },
+      { name: "Threshold", label: "THRESH", sub: "DB", min: -60, max: 0, roundOnSettle: false, decimals: 0, wheelStep: 1, fineWheelStep: 0.5, defaultVal: 0 },
       {
         name: "Ratio", label: "RATIO", sub: ":1", min: 2, max: 16, steps: [2, 4, 8, 16],
         roundOnSettle: true, decimals: 0, defaultVal: 2,
@@ -1372,8 +1399,8 @@ export function createPreampsView(container, store) {
         name: "Release", label: "RELEASE", sub: "S", min: 3.3333333333333335, max: 10000, logScale: true,
         roundOnSettle: false, decimals: 1, defaultVal: 100, formatValue: fmtReleaseSec,
       },
-      { name: "Makeup", label: "MAKEUP", sub: "DB", min: 0, max: 12, roundOnSettle: false, decimals: 1, wheelStep: 1, defaultVal: 0 },
-      { name: "Blend", label: "MIX", sub: "%", min: 0, max: 100, scale: 100, wheelStep: 1, defaultVal: 100 },
+      { name: "Makeup", label: "MAKEUP", sub: "DB", min: 0, max: 12, roundOnSettle: false, decimals: 1, wheelStep: 1, fineWheelStep: 0.1, defaultVal: 0 },
+      { name: "Blend", label: "MIX", sub: "%", min: 0, max: 100, scale: 100, wheelStep: 5, fineWheelStep: 1, defaultVal: 100 },
     ];
 
     const compKnobMap = new Map();
@@ -1400,8 +1427,10 @@ export function createPreampsView(container, store) {
         roundOnSettle: sp.roundOnSettle ?? true,
         decimals: sp.decimals ?? 0,
         wheelStep: sp.wheelStep ?? 1,
+        fineWheelStep: sp.fineWheelStep,
         formatValue: sp.formatValue ?? null,
         defaultValue: sp.scale ? Math.round(rawInit * sp.scale) : rawInit,
+        resetValue: sp.defaultVal,
         onChange: (v) => {
           if (!p || !dspEditable) return;
           ensureCompEngaged();
@@ -1489,6 +1518,7 @@ export function createPreampsView(container, store) {
           entry.knob.setValue(entry.scale !== 1 ? Math.round(val * entry.scale) : val);
         }
       }
+      chosenCompPresetId = preset.id;
       drawCompTransfer();
     });
 
@@ -1496,6 +1526,7 @@ export function createPreampsView(container, store) {
 
     btnCompDelCustom?.addEventListener("click", () => {
       if (!dspEditable || !chosenCompPresetId) return;
+      if (!getCustomCompPresets().some((p) => p.id === chosenCompPresetId)) return;
       const next = getCustomCompPresets().filter((p) => p.id !== chosenCompPresetId);
       chosenCompPresetId = "";
       store.saveUiPref("customCompPresets", next);
@@ -1612,7 +1643,18 @@ export function createPreampsView(container, store) {
   function rebuild() {
     cleanup();
     preampGrid.innerHTML = "";
-    if (!store.paths.inputs) return;
+    if (!store.paths.inputs) {
+      // Disconnected: tear down stale SmartGain/DSP UI so nothing can write to old paths or
+      // corrupt A/B compare memory, and forget A/B slots from the previous session/device.
+      clearTimeout(dspRebuildTimer);
+      sgBar.innerHTML = "";
+      dspPanel.innerHTML = "";
+      dspBindings.clear();
+      refreshPresetDropdowns = null;
+      eqAbMemory.clear();
+      compAbMemory.clear();
+      return;
+    }
 
     buildSmartGain();
     const topo = store.getDeviceTopology();
@@ -1639,6 +1681,7 @@ export function createPreampsView(container, store) {
       clearTimeout(dspRebuildTimer);
       dspRebuildTimer = setTimeout(() => buildDspSection(), 40);
     }
+    if (prop !== "value") return;
     const cbs = paramBindings.get(k);
     if (cbs) cbs.forEach((fn) => fn(value));
     const dcbs = dspBindings.get(k);

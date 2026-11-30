@@ -236,11 +236,14 @@ function createFader(container, opts = {}) {
   trackArea.addEventListener(
     "wheel",
     (e) => {
+      // Shift+wheel arrives as horizontal scroll (deltaY === 0) in Chromium/WebKit
+      const delta = e.deltaY || e.deltaX;
+      if (!delta) return;
       e.preventDefault();
       e.stopPropagation();
       isScrolling = true;
       const step = 1;
-      const dir = e.deltaY < 0 ? 1 : -1;
+      const dir = delta < 0 ? 1 : -1;
       push(currentDb + dir * step, false);
       clearTimeout(scrollTimer);
       scrollTimer = setTimeout(() => {
@@ -625,6 +628,7 @@ export function createMixerView(container, store) {
   }
 
   function saveScene(idx) {
+    if (!store.paths.mixer) return;
     const scenes = [...getSavedScenes()];
     while (scenes.length < 4) scenes.push(null);
     scenes[idx] = captureCurrentScene();
@@ -636,6 +640,7 @@ export function createMixerView(container, store) {
   }
 
   function recallScene(idx) {
+    if (!store.paths.mixer) return false;
     const scenes = getSavedScenes();
     const snap = scenes[idx];
     if (!snap) return false;
@@ -651,6 +656,7 @@ export function createMixerView(container, store) {
   }
 
   function returnToWorkingScene() {
+    if (!store.paths.mixer) return;
     activeSceneIdx = -1;
     store.saveUiPref("activeSceneIdx", -1);
     const working = store.getUiPref("workingScene", null);
@@ -812,17 +818,22 @@ export function createMixerView(container, store) {
     inspectorGrBar = null;
     inspectorGrVal = null;
     inspectorEl.innerHTML = "";
+
+    if (!store.paths.inputs || !store.paths.mixer) {
+      inspectorEl.style.display = "none";
+      return;
+    }
     inspectorEl.style.display = inspectorOpen ? "flex" : "none";
 
-    if (!store.paths.inputs || !store.paths.mixer) return;
-
     const topo = store.getDeviceTopology();
-    const chEntry = topo.inputChannels.find((c) => c.index === inspectedChannel);
-    const isReverb = inspectedChannel === topo.reverbChannelId;
-    const isAnalog = Boolean(chEntry?.isAnalog);
+    let chEntry = topo.inputChannels.find((c) => c.index === inspectedChannel);
+    let isReverb = inspectedChannel === topo.reverbChannelId;
     if (!chEntry && !isReverb) {
       inspectedChannel = topo.inputChannels[0]?.index ?? 0;
+      chEntry = topo.inputChannels.find((c) => c.index === inspectedChannel);
+      isReverb = inspectedChannel === topo.reverbChannelId;
     }
+    const isAnalog = Boolean(chEntry?.isAnalog);
     const accentClass = isAnalog ? "accent-mic" : isReverb ? "accent-rev" : "accent-dig";
     inspectorEl.className = `channel-inspector ${accentClass}`;
 
@@ -893,8 +904,9 @@ export function createMixerView(container, store) {
       `;
 
       const kDecay = createKnob(content.querySelector("#irDecay"), {
-        min: 0, max: 100, muteAtMin: false, unit: "%", compact: true,
+        min: 0, max: 100, muteAtMin: false, unit: "%", compact: true, wheelStep: 5, fineWheelStep: 1,
         defaultValue: Math.round((store.getVal(decayPath, 0.6) ?? 0.6) * 100),
+        resetValue: 60,
         onChange: (v) => store.setParam(decayPath, v / 100),
       });
       kDecay.setDisabled(!editable);
@@ -904,14 +916,16 @@ export function createMixerView(container, store) {
         min: 20, max: 20000, muteAtMin: false, unit: "Hz", compact: true, logScale: true,
         formatValue: fmtFreqShort,
         defaultValue: Math.round(store.getVal(dampPath, 8000) ?? 8000),
+        resetValue: 8000,
         onChange: (v) => store.setParam(dampPath, Math.round(v)),
       });
       kDamp.setDisabled(!editable);
       bindInsp(dampPath, (v) => typeof v === "number" && kDamp.setValue(v));
 
       const kBlend = createKnob(content.querySelector("#irBlend"), {
-        min: 0, max: 100, muteAtMin: false, unit: "%", compact: true,
+        min: 0, max: 100, muteAtMin: false, unit: "%", compact: true, wheelStep: 5, fineWheelStep: 1,
         defaultValue: Math.round((store.getVal(blendPath, 0.8) ?? 0.8) * 100),
+        resetValue: 80,
         onChange: (v) => store.setParam(blendPath, v / 100),
       });
       kBlend.setDisabled(!editable);
@@ -1020,15 +1034,17 @@ export function createMixerView(container, store) {
         `;
 
         const kGain = createKnob(content.querySelector("#iGain"), {
-          min: 0, max: 75, muteAtMin: false, unit: "dB", compact: true, wheelStep: 1,
+          min: 0, max: 75, muteAtMin: false, unit: "dB", compact: true, wheelStep: 1, fineWheelStep: 1,
           defaultValue: store.getVal(gainPath, 0),
+          resetValue: 0,
           onChange: (v) => store.setParam(gainPath, Math.round(v)),
         });
         bindInsp(gainPath, (v) => kGain.setValue(v));
 
         const kPhase = createKnob(content.querySelector("#iPhase"), {
-          min: 0, max: 180, muteAtMin: false, unit: "°", compact: true, wheelStep: 1,
+          min: 0, max: 180, muteAtMin: false, unit: "°", compact: true, wheelStep: 5, fineWheelStep: 1,
           defaultValue: store.getVal(apfPhasePath, 90),
+          resetValue: 90,
           onChange: (v) => {
             if (apfTypePath && store.getVal(apfTypePath, 11) === 11) {
               store.setParam(apfTypePath, 13);
@@ -1039,8 +1055,9 @@ export function createMixerView(container, store) {
         bindInsp(apfPhasePath, (v) => kPhase.setValue(v));
 
         const kHpf = createKnob(content.querySelector("#iHpf"), {
-          min: 20, max: 250, muteAtMin: false, unit: "Hz", compact: true, wheelStep: 1,
+          min: 20, max: 250, muteAtMin: false, unit: "Hz", compact: true, wheelStep: 5, fineWheelStep: 1,
           defaultValue: store.getVal(hpfFreqPath, 100),
+          resetValue: 100,
           onChange: (v) => {
             if (hpfEnPath && !store.getVal(hpfEnPath, 0)) {
               store.setParam(hpfEnPath, 1);
@@ -1376,9 +1393,15 @@ export function createMixerView(container, store) {
         });
       }
 
+      const fmtSignedDb = (v) => {
+        const n = Math.abs(v) < 0.05 ? 0 : v;
+        return n > 0 ? `+${n.toFixed(1)}` : n.toFixed(1);
+      };
+
       const kFreq = createKnob(content.querySelector("#ieqFreq"), {
         min: 20, max: 20000, muteAtMin: false, compact: true, logScale: true,
         defaultValue: curBand() ? store.getVal(curBand().f, 1000) : 1000,
+        resetValue: () => (EQ_DEFAULT_BANDS[selectedEqBand] || EQ_DEFAULT_BANDS[1]).f,
         formatValue: fmtFreqShort,
         onChange: (v) => {
           const b = curBand();
@@ -1393,7 +1416,8 @@ export function createMixerView(container, store) {
         min: -12, max: 12, centerZero: true, muteAtMin: false, compact: true,
         roundOnSettle: false, decimals: 1, wheelStep: 1, fineWheelStep: 0.1,
         defaultValue: curBand() ? store.getVal(curBand().g, 0) : 0,
-        formatValue: (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)),
+        resetValue: 0,
+        formatValue: fmtSignedDb,
         onChange: (v) => {
           const b = curBand();
           if (b && dspEditable) {
@@ -1407,6 +1431,7 @@ export function createMixerView(container, store) {
         min: 0.5, max: 12, muteAtMin: false, compact: true, logScale: true,
         roundOnSettle: false, decimals: 1, wheelStep: 0.2, fineWheelStep: 0.1,
         defaultValue: curBand() ? store.getVal(curBand().q, 1) : 1,
+        resetValue: () => (EQ_DEFAULT_BANDS[selectedEqBand] || EQ_DEFAULT_BANDS[1]).q,
         onChange: (v) => {
           const b = curBand();
           if (b && dspEditable) {
@@ -1521,8 +1546,7 @@ export function createMixerView(container, store) {
 
         const sb = bStates[selectedEqBand];
         if (sb) {
-          const gStr = sb.gain > 0 ? `+${sb.gain.toFixed(1)}` : sb.gain.toFixed(1);
-          readoutEl.textContent = `B${selectedEqBand + 1} · ${fmtFreqShort(sb.freq)}Hz · ${gStr}dB · Q${sb.q.toFixed(1)}`;
+          readoutEl.textContent = `B${selectedEqBand + 1} · ${fmtFreqShort(sb.freq)}Hz · ${fmtSignedDb(sb.gain)}dB · Q${sb.q.toFixed(1)}`;
         }
       }
 
@@ -1544,6 +1568,9 @@ export function createMixerView(container, store) {
       }
 
       function selectBand(idx) {
+        kFreq.cancelInteraction();
+        kGain.cancelInteraction();
+        kQ.cancelInteraction();
         selectedEqBand = idx;
         syncSelectedBandControls();
       }
@@ -1663,7 +1690,7 @@ export function createMixerView(container, store) {
         return s.toFixed(1);
       };
       const compKnobSpecs = [
-        { name: "Threshold", label: "THRESH", sub: "DB", min: -60, max: 0, wheelStep: 1, defaultVal: 0 },
+        { name: "Threshold", label: "THRESH", sub: "DB", min: -60, max: 0, roundOnSettle: false, decimals: 0, wheelStep: 1, fineWheelStep: 0.5, defaultVal: 0 },
         {
           name: "Ratio", label: "RATIO", sub: ":1", min: 2, max: 16, steps: [2, 4, 8, 16],
           roundOnSettle: true, decimals: 0, defaultVal: 2,
@@ -1677,8 +1704,8 @@ export function createMixerView(container, store) {
           name: "Release", label: "RELEASE", sub: "S", min: 3.3333333333333335, max: 10000, logScale: true,
           roundOnSettle: false, decimals: 1, defaultVal: 100, formatValue: fmtReleaseSec,
         },
-        { name: "Makeup", label: "MAKEUP", sub: "DB", min: 0, max: 12, roundOnSettle: false, decimals: 1, wheelStep: 1, defaultVal: 0 },
-        { name: "Blend", label: "MIX", sub: "%", min: 0, max: 100, scale: 100, wheelStep: 1, defaultVal: 100 },
+        { name: "Makeup", label: "MAKEUP", sub: "DB", min: 0, max: 12, roundOnSettle: false, decimals: 1, wheelStep: 1, fineWheelStep: 0.1, defaultVal: 0 },
+        { name: "Blend", label: "MIX", sub: "%", min: 0, max: 100, scale: 100, wheelStep: 5, fineWheelStep: 1, defaultVal: 100 },
       ];
 
       const compKnobs = [];
@@ -1705,8 +1732,10 @@ export function createMixerView(container, store) {
           roundOnSettle: sp.roundOnSettle ?? true,
           decimals: sp.decimals ?? 0,
           wheelStep: sp.wheelStep ?? 1,
+          fineWheelStep: sp.fineWheelStep,
           formatValue: sp.formatValue ?? null,
           defaultValue: sp.scale ? Math.round(rawInit * sp.scale) : rawInit,
+          resetValue: sp.defaultVal,
           onChange: (v) => {
             if (!p || !dspEditable) return;
             ensureCompEngaged();
@@ -1813,6 +1842,14 @@ export function createMixerView(container, store) {
 
     const mixerPath = store.paths.mixer;
     if (!mixerPath) {
+      clearTimeout(inspRebuildTimer);
+      inspRebuildTimer = null;
+      busMasterSlot.innerHTML = "";
+      inspectorBindings.clear();
+      inspectorGrBar = null;
+      inspectorGrVal = null;
+      inspectorEl.innerHTML = "";
+      inspectorEl.style.display = "none";
       stripsEl.innerHTML = `<div class="phase-placeholder"><span class="phase-tag">WAITING FOR DEVICE</span><h3>Searching for Audient iD MK3…</h3></div>`;
       return;
     }
@@ -1904,13 +1941,13 @@ export function createMixerView(container, store) {
             <div class="strip-head clickable-head head-left" ${inspAttr0}>
               <div class="strip-nums">${meta.nums[0]}</div>
               <div class="strip-subtag">${meta.tag} ${meta.tags[0]}<span class="pip-48" id="pip48_0" title="48V Phantom Power ON"></span></div>
-              <div class="strip-name scribble-name" id="name0" title="Double-click to rename">${dispName0}</div>
+              <div class="strip-name scribble-name" id="name0" title="Double-click to rename"></div>
             </div>
             <span class="pair-plus-glyph" aria-hidden="true">+</span>
             <div class="strip-head clickable-head head-right" ${inspAttr1}>
               <div class="strip-nums">${meta.nums[1]}</div>
               <div class="strip-subtag">${meta.tag} ${meta.tags[1]}<span class="pip-48" id="pip48_1" title="48V Phantom Power ON"></span></div>
-              <div class="strip-name scribble-name" id="name1" title="Double-click to rename">${dispName1}</div>
+              <div class="strip-name scribble-name" id="name1" title="Double-click to rename"></div>
             </div>
           </div>
 
@@ -2003,8 +2040,12 @@ export function createMixerView(container, store) {
           inp.addEventListener("blur", () => commit(false));
         });
       }
-      wireScribble(pairCard.querySelector("#name0"), key0, ch0.name);
-      wireScribble(pairCard.querySelector("#name1"), key1, ch1.name);
+      const name0El = pairCard.querySelector("#name0");
+      const name1El = pairCard.querySelector("#name1");
+      if (name0El) name0El.textContent = dispName0;
+      if (name1El) name1El.textContent = dispName1;
+      wireScribble(name0El, key0, ch0.name);
+      wireScribble(name1El, key1, ch1.name);
 
       // Subtle 48V phantom power indicator pip on analog mic channels (invisible when OFF)
       if (meta.isAnalog && meta.inputChs) {
@@ -2022,11 +2063,13 @@ export function createMixerView(container, store) {
 
       const pan0 = createKnob(pairCard.querySelector("#pan0"), {
         min: -64, max: 64, centerZero: true, muteAtMin: false, showUnit: false, compact: true, showTicks: false,
+        wheelStep: 4, fineWheelStep: 1,
         defaultValue: store.getVal(ch0.pan, 0),
         onChange: (v) => store.setParam(ch0.pan, v),
       });
       const pan1 = createKnob(pairCard.querySelector("#pan1"), {
         min: -64, max: 64, centerZero: true, muteAtMin: false, showUnit: false, compact: true, showTicks: false,
+        wheelStep: 4, fineWheelStep: 1,
         defaultValue: store.getVal(ch1.pan, 0),
         onChange: (v) => store.setParam(ch1.pan, v),
       });
@@ -2325,9 +2368,9 @@ export function createMixerView(container, store) {
     if (prop === "editable" || (store.paths.sampleRate && pathKey(store.paths.sampleRate) === k)) {
       scheduleInspectorRebuild();
     }
-    if (prop === "value") {
-      scheduleWorkingSceneSave();
-    }
+    if (prop !== "value") return;
+    scheduleWorkingSceneSave();
+
     const busCbs = busParamBindings.get(k);
     if (busCbs) busCbs.forEach((fn) => fn(value));
 

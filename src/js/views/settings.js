@@ -235,9 +235,15 @@ export function createSettingsView(container, store, callbacks = {}) {
         <div class="settings-card-row">
           <div>
             <div class="set-row-title">Software Updates</div>
-            <div class="set-row-desc" id="updateStatusDesc">iD Interface v${appVersion} · Checks GitHub Releases</div>
+            <div class="set-row-desc" id="updateStatusDesc">${
+              lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`
+            }</div>
           </div>
-          <button type="button" class="mini-pill-btn hw-mem-btn" id="btnCheckUpdates">CHECK</button>
+          <button type="button" class="mini-pill-btn hw-mem-btn${
+            lastUpdateCheck?.status === "available" ? " is-confirmed is-pulsing" : ""
+          }" id="btnCheckUpdates">${
+            lastUpdateCheck?.status === "available" ? "UPDATE" : "CHECK"
+          }</button>
         </div>
       `;
       const selOfflineEngine = devCol.querySelector("#setOfflineEngine");
@@ -250,6 +256,13 @@ export function createSettingsView(container, store, callbacks = {}) {
             if (info?.appVersion) appVersion = info.appVersion;
             if (info?.activeEngine) activeEngine = info.activeEngine;
             if (info?.mode && selOfflineEngine) selOfflineEngine.value = info.mode;
+            if (info && !info.directAvailable && selOfflineEngine) {
+              const directOpt = selOfflineEngine.querySelector('option[value="direct_usb"]');
+              if (directOpt) {
+                directOpt.disabled = true;
+                directOpt.textContent = "Direct USB (Unavailable)";
+              }
+            }
             if (updateStatusDesc && !lastUpdateCheck) {
               updateStatusDesc.textContent = `iD Interface v${appVersion} · Checks GitHub Releases`;
             }
@@ -264,15 +277,26 @@ export function createSettingsView(container, store, callbacks = {}) {
           btnCheckUpdates.disabled = true;
           btnCheckUpdates.textContent = "UPDATING…";
           if (updateStatusDesc) updateStatusDesc.textContent = `Downloading v${lastUpdateCheck.latestVersion} & restarting…`;
+          const restoreBtn = (openedBrowser = false) => {
+            btnCheckUpdates.disabled = false;
+            btnCheckUpdates.textContent = "UPDATE";
+            if (openedBrowser && updateStatusDesc) {
+              updateStatusDesc.textContent = `Opened v${lastUpdateCheck.latestVersion} download page in browser`;
+            }
+          };
           try {
-            await invoke("install_app_update", {
+            const outcome = await invoke("install_app_update", {
               portableUrl: lastUpdateCheck.portableUrl || "",
               setupUrl: lastUpdateCheck.setupUrl || "",
               fallbackUrl: lastUpdateCheck.downloadUrl || lastUpdateCheck.releaseUrl || "",
             });
+            if (outcome === "browser") {
+              restoreBtn(true);
+            } else {
+              setTimeout(() => restoreBtn(false), 3500);
+            }
           } catch {
-            btnCheckUpdates.disabled = false;
-            btnCheckUpdates.textContent = "UPDATE";
+            restoreBtn(true);
             invoke("open_external_url", { url: lastUpdateCheck.downloadUrl }).catch(() => {});
           }
           return;
@@ -559,7 +583,8 @@ export function createSettingsView(container, store, callbacks = {}) {
         await store.setCustomFnMode(val.slice(7));
       } else if (val.startsWith("hw:")) {
         await store.setParam(p.fnKeyMode, Number(val.slice(3)));
-        if ((store.customFnMode || "none") !== "none") {
+        // Custom Studio Actions belong to Direct USB; never clear the saved one while on ADM
+        if (activeEngine === "direct_usb" && (store.customFnMode || "none") !== "none") {
           await store.setCustomFnMode("none");
         }
       }
@@ -650,8 +675,10 @@ export function createSettingsView(container, store, callbacks = {}) {
           }</div>
         </div>
         <div class="rt-toggles">
-          <button type="button" class="mini-pill-btn hw-mem-btn" id="btnCheckUpdates" title="Check GitHub Releases for a newer version">${
-            lastUpdateCheck?.status === "available" ? "DOWNLOAD" : "CHECK"
+          <button type="button" class="mini-pill-btn hw-mem-btn${
+            lastUpdateCheck?.status === "available" ? " is-confirmed is-pulsing" : ""
+          }" id="btnCheckUpdates" title="Check GitHub Releases for a newer version">${
+            lastUpdateCheck?.status === "available" ? "UPDATE" : "CHECK"
           }</button>
         </div>
       </div>
@@ -816,15 +843,26 @@ export function createSettingsView(container, store, callbacks = {}) {
         btnCheckUpdates.disabled = true;
         btnCheckUpdates.textContent = "UPDATING…";
         if (updateStatusDesc) updateStatusDesc.textContent = `Downloading v${lastUpdateCheck.latestVersion} & restarting…`;
+        const restoreBtn = (openedBrowser = false) => {
+          btnCheckUpdates.disabled = false;
+          btnCheckUpdates.textContent = "UPDATE";
+          if (openedBrowser && updateStatusDesc) {
+            updateStatusDesc.textContent = `Opened v${lastUpdateCheck.latestVersion} download page in browser`;
+          }
+        };
         try {
-          await invoke("install_app_update", {
+          const outcome = await invoke("install_app_update", {
             portableUrl: lastUpdateCheck.portableUrl || "",
             setupUrl: lastUpdateCheck.setupUrl || "",
             fallbackUrl: lastUpdateCheck.downloadUrl || lastUpdateCheck.releaseUrl || "",
           });
+          if (outcome === "browser") {
+            restoreBtn(true);
+          } else {
+            setTimeout(() => restoreBtn(false), 3500);
+          }
         } catch {
-          btnCheckUpdates.disabled = false;
-          btnCheckUpdates.textContent = "UPDATE";
+          restoreBtn(true);
           invoke("open_external_url", { url: lastUpdateCheck.downloadUrl }).catch(() => {});
         }
         return;
@@ -880,6 +918,7 @@ export function createSettingsView(container, store, callbacks = {}) {
 
   store.onSnapshot(rebuild);
   store.onParam((changedPath, prop, value) => {
+    if (prop !== "value") return;
     const cbs = paramBindings.get(pathKey(changedPath));
     if (cbs) cbs.forEach((fn) => fn(value));
   });

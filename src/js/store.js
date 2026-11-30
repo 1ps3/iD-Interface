@@ -35,6 +35,8 @@ class AdmClientStore {
     this.activeMixBus = 0; // 0=Main Mix, 1=Mix A, 2=Mix B, 3=Reverb
     this.customFnMode = "none";
     this.uiPrefs = {};
+    this._prefsLoaded = false;
+    this._pendingPrefs = {};
     this._prefsSaveTimer = null;
     this._lastSent = new Map(); // pathKey -> { value, ts, lastLocalEditMs, timer, pendingVal, pendingPath }
   }
@@ -83,7 +85,15 @@ class AdmClientStore {
       invoke("get_ui_prefs").catch(() => ({})),
     ]);
 
-    this.uiPrefs = uiPrefs && typeof uiPrefs === "object" && !Array.isArray(uiPrefs) ? { ...uiPrefs } : {};
+    const loadedPrefs = uiPrefs && typeof uiPrefs === "object" && !Array.isArray(uiPrefs) ? { ...uiPrefs } : {};
+    // Merge any prefs saved before the persisted prefs finished loading (never wipe theme/scenes/etc.)
+    const pending = this._pendingPrefs;
+    this.uiPrefs = { ...loadedPrefs, ...pending };
+    this._prefsLoaded = true;
+    this._pendingPrefs = {};
+    if (Object.keys(pending).length) {
+      invoke("save_ui_prefs", { prefs: this.uiPrefs }).catch(() => {});
+    }
     this._prefsSubs.forEach((fn) => fn(this.uiPrefs));
     this.customFnMode = customFn || "none";
     this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
@@ -132,6 +142,11 @@ class AdmClientStore {
   saveUiPref(key, value) {
     if (this.uiPrefs[key] === value) return Promise.resolve();
     this.uiPrefs[key] = value;
+    if (!this._prefsLoaded) {
+      // Defer until persisted prefs load, otherwise this partial object would overwrite them all
+      this._pendingPrefs[key] = value;
+      return Promise.resolve();
+    }
     return invoke("save_ui_prefs", { prefs: this.uiPrefs }).catch(() => {});
   }
 
@@ -577,7 +592,7 @@ class AdmClientStore {
     if (elapsed >= 16 && !slot.timer) {
       slot.value = value;
       slot.ts = now;
-      await invoke("set_param", { path, value });
+      await invoke("set_param", { path, value }).catch(() => {});
       return;
     }
 

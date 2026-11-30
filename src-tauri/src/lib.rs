@@ -124,6 +124,13 @@ fn save_config(path: &Option<PathBuf>, cfg: &PersistedConfig) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        // Write to a temp file and atomically rename over config.json so a crash or power loss
+        // mid-write can never leave a truncated file (which would silently reset every setting).
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, p).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::write(p, json);
     }
 }
@@ -951,6 +958,9 @@ async fn set_backend_mode(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BackendInfo, String> {
+    if mode == BackendMode::DirectUsb && !state.backend_info.lock().await.direct_available {
+        return Err("Direct USB is unavailable: the Audient USB driver was not found".into());
+    }
     {
         let mut st = state.store.lock().await;
         st.config.backend_mode = mode;
@@ -1141,6 +1151,11 @@ async fn set_custom_fn_mode(
 ) -> Result<(), String> {
     let fn_key_mode = {
         let mut st = state.store.lock().await;
+        if st.custom_fn_mode != mode {
+            // Never let a stale Reference Level "previous volume" survive a mode change
+            st.prev_main_vol_before_ref = None;
+            st.last_fn_active = None;
+        }
         st.custom_fn_mode = mode;
         st.config.custom_fn_mode = mode;
         st.save_current_config();
@@ -1254,19 +1269,43 @@ fn set_window_rect_atomic(
     let _ = window.set_position(Position::Physical(pos));
 }
 
-fn capture_current_window_bounds(window: &tauri::WebviewWindow, cfg: &mut PersistedConfig) {
+/// Live window geometry captured WITHOUT holding the store lock.
+/// Window getters called off the main thread block on the event loop, so they must never run
+/// while `store` is locked (the main thread may be waiting on that same lock → permanent hang).
+struct WindowBoundsSnapshot {
+    is_full: bool,
+    minimized: bool,
+    state: WindowFrameState,
+    pos: Option<PhysicalPosition<i32>>,
+    size: Option<tauri::PhysicalSize<u32>>,
+}
+
+fn snapshot_window_bounds(window: &tauri::WebviewWindow) -> WindowBoundsSnapshot {
     let is_full = CURRENT_WINDOW_IS_FULL.load(Ordering::Relaxed);
+    let minimized = window.is_minimized().unwrap_or(false);
+    let state = query_window_state(window);
+    WindowBoundsSnapshot {
+        is_full,
+        minimized,
+        state,
+        pos: window.outer_position().ok(),
+        size: window.outer_size().ok(),
+    }
+}
+
+fn apply_window_bounds(snap: &WindowBoundsSnapshot, cfg: &mut PersistedConfig) {
+    let is_full = snap.is_full;
     cfg.window_layout.mode = Some(if is_full { "full" } else { "compact" }.to_string());
 
-    if window.is_minimized().unwrap_or(false) {
+    if snap.minimized {
         return;
     }
 
     if is_full {
-        let state = query_window_state(window);
+        let state = snap.state;
         cfg.window_layout.full.maximized = state.maximized;
         if !state.maximized && !state.fullscreen && !state.snapped {
-            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+            if let (Some(pos), Some(size)) = (snap.pos, snap.size) {
                 if pos.x > -30000 && pos.y > -30000 && size.width >= 600 && size.height >= 400 {
                     cfg.window_layout.full.x = Some(pos.x);
                     cfg.window_layout.full.y = Some(pos.y);
@@ -1275,7 +1314,7 @@ fn capture_current_window_bounds(window: &tauri::WebviewWindow, cfg: &mut Persis
                 }
             }
         }
-    } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+    } else if let (Some(pos), Some(size)) = (snap.pos, snap.size) {
         if pos.x > -30000 && pos.y > -30000 && size.width >= 200 && size.height >= 140 {
             cfg.window_layout.compact.x = Some(pos.x);
             cfg.window_layout.compact.y = Some(pos.y);
@@ -1286,22 +1325,27 @@ fn capture_current_window_bounds(window: &tauri::WebviewWindow, cfg: &mut Persis
     }
 }
 
-fn schedule_window_layout_save(window: tauri::WebviewWindow) {
-    use std::sync::atomic::AtomicU64;
-    static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Cancel any pending debounced layout save (e.g. right before a Compact <-> Full mode switch).
+fn cancel_pending_layout_save() {
+    LAYOUT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+fn schedule_window_layout_save(window: tauri::WebviewWindow) {
     if !WINDOW_LAYOUT_READY.load(Ordering::Relaxed) {
         return;
     }
-    let gen = SAVE_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let save_gen = LAYOUT_SAVE_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(350)).await;
-        if SAVE_GEN.load(Ordering::Relaxed) != gen {
+        if LAYOUT_SAVE_GEN.load(Ordering::Relaxed) != save_gen {
             return;
         }
+        let snap = snapshot_window_bounds(&window);
         let app_state = window.state::<AppState>();
         let mut st = app_state.store.lock().await;
-        capture_current_window_bounds(&window, &mut st.config);
+        apply_window_bounds(&snap, &mut st.config);
         st.save_current_config();
     });
 }
@@ -1320,6 +1364,7 @@ async fn set_window_size(
 ) -> Result<(), String> {
     let target_full = is_full.unwrap_or_else(|| resizable.unwrap_or(true));
     let prev_full = CURRENT_WINDOW_IS_FULL.load(Ordering::Relaxed);
+    cancel_pending_layout_save();
 
     // Capture live pre-switch window geometry BEFORE unmaximizing so "anchor_right"
     // collapses smoothly to the exact top-right corner of the current window (even if maximized).
@@ -1328,12 +1373,17 @@ async fn set_window_size(
         window.outer_size().ok(),
         window.current_monitor().ok().flatten(),
     );
+    let outgoing_snap = if prev_full != target_full {
+        Some(snapshot_window_bounds(&window))
+    } else {
+        None
+    };
 
     // Save outgoing mode's exact monitor/position/maximized state before switching
     let (saved_target_bounds, remember_mode_pos) = {
         let mut st = state.store.lock().await;
-        if prev_full != target_full {
-            capture_current_window_bounds(&window, &mut st.config);
+        if let Some(ref snap) = outgoing_snap {
+            apply_window_bounds(snap, &mut st.config);
         }
         st.config.window_layout.mode =
             Some(if target_full { "full" } else { "compact" }.to_string());
@@ -1429,6 +1479,14 @@ async fn set_window_size(
 
     if let Some(pos) = target_pos {
         set_window_rect_atomic(&window, pos, phys_w, phys_h);
+    } else if target_full {
+        // Restore the user's saved Full Console size (never shrink back to the default)
+        window
+            .set_size(Size::Physical(tauri::PhysicalSize::new(
+                phys_w.max(1) as u32,
+                phys_h.max(1) as u32,
+            )))
+            .map_err(|e| format!("Failed to resize window: {e}"))?;
     } else {
         window
             .set_size(Size::Logical(LogicalSize { width, height }))
@@ -1889,37 +1947,39 @@ struct TrayMenuState {
     is_visible: bool,
 }
 
-fn build_tray_menu_state_blocking(app: &AppHandle) -> TrayMenuState {
+fn build_tray_menu_state_nonblocking(app: &AppHandle) -> Option<TrayMenuState> {
     let state = app.state::<AppState>();
-    let (theme, connected, is_muted) = {
-        let st = state.store.blocking_lock();
-        let default_theme = if cfg!(target_os = "macos") { "liquidglass" } else { "obsidian" };
-        let theme = st
-            .config
-            .ui_prefs
-            .get("theme")
-            .and_then(|v| v.as_str())
-            .unwrap_or(default_theme)
-            .to_string();
-        let muted = st.get_int_val(&st.main_mute_path) != 0;
-        (theme, st.connected, muted)
+    let default_theme = if cfg!(target_os = "macos") { "liquidglass" } else { "obsidian" };
+    let (theme, connected, is_muted) = match state.store.try_lock() {
+        Ok(st) => {
+            let theme = st
+                .config
+                .ui_prefs
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_theme)
+                .to_string();
+            let muted = st.get_int_val(&st.main_mute_path) != 0;
+            (theme, st.connected, muted)
+        }
+        Err(_) => return None,
     };
-    let device_name = {
-        let bi = state.backend_info.blocking_lock();
-        bi.device_name.clone()
+    let device_name = match state.backend_info.try_lock() {
+        Ok(bi) => bi.device_name.clone(),
+        Err(_) => return None,
     };
     let is_visible = app
         .get_webview_window("main")
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
-    TrayMenuState {
+    Some(TrayMenuState {
         theme,
         connected,
         device_name,
         is_compact: !CURRENT_WINDOW_IS_FULL.load(Ordering::Relaxed),
         is_muted,
         is_visible,
-    }
+    })
 }
 
 async fn build_tray_menu_state_async(app: &AppHandle) -> TrayMenuState {
@@ -2038,8 +2098,17 @@ fn show_tray_menu_at(app: &AppHandle, click_pos: PhysicalPosition<f64>) {
     }
 
     set_window_rect_atomic(&tray_win, PhysicalPosition::new(target_x, target_y), phys_w, phys_h);
-    let menu_state = build_tray_menu_state_blocking(app);
-    let _ = tray_win.emit("tray-menu-state", menu_state);
+    if let Some(menu_state) = build_tray_menu_state_nonblocking(app) {
+        let _ = tray_win.emit("tray-menu-state", menu_state);
+    } else {
+        // Store mutex was momentarily contended on the GUI thread; push authoritative state asynchronously
+        let app_clone = app.clone();
+        let win_clone = tray_win.clone();
+        tauri::async_runtime::spawn(async move {
+            let menu_state = build_tray_menu_state_async(&app_clone).await;
+            let _ = win_clone.emit("tray-menu-state", menu_state);
+        });
+    }
     let _ = tray_win.show();
     let _ = tray_win.set_focus();
 }
@@ -2111,21 +2180,15 @@ async fn tray_menu_action(
             }
         }
         "quit" => {
+            let snap = app.get_webview_window("main").map(|w| snapshot_window_bounds(&w));
             {
                 let mut st = state.store.lock().await;
-                if let Some(w) = app.get_webview_window("main") {
-                    capture_current_window_bounds(&w, &mut st.config);
+                if let Some(ref s) = snap {
+                    apply_window_bounds(s, &mut st.config);
                 }
                 st.save_current_config();
             }
-            let _ = state.cmd_tx.send(OutboundPropertyChange {
-                path: Vec::new(),
-                prop: "__hw_save_boot".to_string(),
-                value: JuceVar::Int(1),
-            });
-            tokio::time::sleep(Duration::from_millis(90)).await;
-            wait_for_usb_worker_shutdown();
-            app.exit(0);
+            finish_quit(app.clone()).await;
         }
         _ => {}
     }
@@ -2161,9 +2224,10 @@ async fn hide_to_tray(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let snap = snapshot_window_bounds(&window);
     {
         let mut st = state.store.lock().await;
-        capture_current_window_bounds(&window, &mut st.config);
+        apply_window_bounds(&snap, &mut st.config);
         st.save_current_config();
     }
     let _ = state.cmd_tx.send(OutboundPropertyChange {
@@ -2188,20 +2252,31 @@ async fn quit_app(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let snap = snapshot_window_bounds(&window);
     {
         let mut st = state.store.lock().await;
-        capture_current_window_bounds(&window, &mut st.config);
+        apply_window_bounds(&snap, &mut st.config);
         st.save_current_config();
     }
-    let _ = state.cmd_tx.send(OutboundPropertyChange {
-        path: Vec::new(),
-        prop: "__hw_save_boot".to_string(),
-        value: JuceVar::Int(1),
-    });
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    wait_for_usb_worker_shutdown();
-    app.exit(0);
+    finish_quit(app).await;
     Ok(())
+}
+
+/// Commit the hardware Boot State, let the USB worker release the device cleanly, then exit.
+/// Uses `app.exit(0)` (not a window close) because the hidden tray-menu window would otherwise
+/// keep the process alive headless after the main window is destroyed.
+async fn finish_quit(app: AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        let _ = state.cmd_tx.send(OutboundPropertyChange {
+            path: Vec::new(),
+            prop: "__hw_save_boot".to_string(),
+            value: JuceVar::Int(1),
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -2211,7 +2286,7 @@ async fn install_app_update(
     fallback_url: String,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -2230,10 +2305,11 @@ async fn install_app_update(
             .contains("\\program files");
 
         // Flush config & hardware boot state before replacing/restarting
+        let snap = app.get_webview_window("main").map(|w| snapshot_window_bounds(&w));
         {
             let mut st = state.store.lock().await;
-            if let Some(w) = app.get_webview_window("main") {
-                capture_current_window_bounds(&w, &mut st.config);
+            if let Some(ref s) = snap {
+                apply_window_bounds(s, &mut st.config);
             }
             st.save_current_config();
         }
@@ -2306,8 +2382,9 @@ async fn install_app_update(
                 .map_err(|e| format!("Failed to spawn updater: {e}"))?;
 
             tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
             app.exit(0);
-            return Ok(());
+            return Ok("restarting".into());
         }
 
         // Installed copy (Program Files): download & launch the NSIS installer directly
@@ -2336,12 +2413,14 @@ async fn install_app_update(
             if dl.success() && tmp_setup.exists() {
                 let _ = std::process::Command::new(&tmp_setup).spawn();
                 tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
                 app.exit(0);
-                return Ok(());
+                return Ok("restarting".into());
             }
         }
 
-        open_external_url(fallback_url).await
+        open_external_url(fallback_url).await?;
+        Ok("browser".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -2350,7 +2429,8 @@ async fn install_app_update(
         let allowed = fallback_url.starts_with("https://github.com/1ps3/iD-Interface/")
             || fallback_url.starts_with("https://objects.githubusercontent.com/");
         if !allowed || !fallback_url.to_ascii_lowercase().ends_with(".dmg") {
-            return open_external_url(fallback_url).await;
+            open_external_url(fallback_url).await?;
+            return Ok("browser".into());
         }
 
         // Locate enclosing .app bundle (e.g. /Applications/iD Interface.app)
@@ -2360,14 +2440,16 @@ async fn install_app_update(
             .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
             .map(|p| p.to_path_buf());
         let Some(app_bundle) = app_bundle else {
-            return open_external_url(fallback_url).await;
+            open_external_url(fallback_url).await?;
+            return Ok("browser".into());
         };
 
         // Flush config & hardware boot state before replacing/restarting
+        let snap = app.get_webview_window("main").map(|w| snapshot_window_bounds(&w));
         {
             let mut st = state.store.lock().await;
-            if let Some(w) = app.get_webview_window("main") {
-                capture_current_window_bounds(&w, &mut st.config);
+            if let Some(ref s) = snap {
+                apply_window_bounds(s, &mut st.config);
             }
             st.save_current_config();
         }
@@ -2391,7 +2473,8 @@ async fn install_app_update(
 
         if !dl.success() || std::fs::metadata(&tmp_dmg).map(|m| m.len()).unwrap_or(0) < 500_000 {
             let _ = std::fs::remove_file(&tmp_dmg);
-            return open_external_url(fallback_url).await;
+            open_external_url(fallback_url).await?;
+            return Ok("browser".into());
         }
 
         let mnt_dir = std::env::temp_dir().join("id-interface-update-mnt");
@@ -2451,14 +2534,16 @@ async fn install_app_update(
             .map_err(|e| format!("Failed to spawn macOS updater: {e}"))?;
 
         tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
         app.exit(0);
-        Ok(())
+        Ok("restarting".into())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (portable_url, setup_url, app, state);
-        open_external_url(fallback_url).await
+        open_external_url(fallback_url).await?;
+        Ok("browser".into())
     }
 }
 
@@ -2634,6 +2719,7 @@ async fn handle_adm_frame(
             let mut scene_toggle: Option<usize> = None;
             let mut hp1_db: Option<f64> = None;
             let mut needs_snapshot = changes.len() > 16;
+            let mut structural_change = false;
 
             let snapshot = {
                 let mut st = store.lock().await;
@@ -2648,7 +2734,9 @@ async fn handle_adm_frame(
                             }
 
                             // Intercept physical Function button presses for Custom Studio Actions
+                            // (Custom Studio Actions are exclusive to Direct USB mode)
                             if prop == "value"
+                                && st.config.backend_mode == BackendMode::DirectUsb
                                 && st.custom_fn_mode != CustomFnMode::None
                                 && st.fn_active_path.as_ref() == Some(&path)
                             {
@@ -2685,10 +2773,18 @@ async fn handle_adm_frame(
                             needs_snapshot = true;
                             if let Some(root) = st.root.as_mut() {
                                 apply_sync_change(root, &other);
+                                structural_change = true;
                             } else if let SyncChange::FullSync(tree) = other {
                                 st.load_tree(tree);
                             }
                         }
+                    }
+                }
+                // Child add/remove/move or a full re-sync shifts tree indices, so re-resolve every
+                // cached param path (HP1 vol, Main Mute, FnActive, SR, ...) against the new layout.
+                if structural_change {
+                    if let Some(tree) = st.root.take() {
+                        st.load_tree(tree);
                     }
                 }
                 if needs_snapshot {
@@ -2935,7 +3031,7 @@ async fn run_direct_usb_session(
 
                 had_disconnected = true;
                 let _ = usb_ev_tx.send(UsbEvent::Disconnected);
-                if !stop_worker.load(Ordering::Relaxed) {
+                if !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(800));
                 }
                 continue;
@@ -3065,7 +3161,7 @@ async fn run_direct_usb_session(
 
             had_disconnected = true;
             let _ = usb_ev_tx.send(UsbEvent::Disconnected);
-            if !stop_worker.load(Ordering::Relaxed) {
+            if !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(800));
             }
         }
@@ -3430,6 +3526,10 @@ async fn run_adm_session(
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
+                    // Internal Direct-USB-only control messages must never reach ADM's ValueTree
+                    if cmd.prop.starts_with("__hw_") {
+                        continue;
+                    }
                     let now = Instant::now();
                     if pending.is_empty() && now.duration_since(last_flush) >= MIN_FLUSH_INTERVAL {
                         let pkt = encode_property_change(&cmd.path, &cmd.prop, &cmd.value, seq);
@@ -3494,10 +3594,21 @@ async fn run_backend_coordinator(
     backend_info: Arc<Mutex<BackendInfo>>,
 ) {
     loop {
+        if APP_EXITING.load(Ordering::Relaxed) {
+            break;
+        }
         let mode = *mode_rx.borrow();
         match mode {
             BackendMode::DirectUsb => {
                 run_direct_usb_session(&app, &mut mode_rx, &mut cmd_rx, &store, &backend_info).await;
+                // If the USB worker ended on its own (e.g. driver failed to load) rather than
+                // because the user switched engines, back off instead of respawning in a hot loop.
+                if *mode_rx.borrow() == BackendMode::DirectUsb && !APP_EXITING.load(Ordering::Relaxed) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = mode_rx.changed() => {}
+                    }
+                }
             }
             BackendMode::Adm => {
                 run_adm_session(
@@ -3958,10 +4069,16 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 let pref_key = close_action_pref_key();
+                // Read geometry first (we're on the main thread, so getters are direct),
+                // then take the store lock only for the in-memory merge + save.
+                let snap = window
+                    .app_handle()
+                    .get_webview_window(window.label())
+                    .map(|wv| snapshot_window_bounds(&wv));
                 let close_action = {
                     let mut st = state.store.blocking_lock();
-                    if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
-                        capture_current_window_bounds(&wv, &mut st.config);
+                    if let Some(ref s) = snap {
+                        apply_window_bounds(s, &mut st.config);
                     }
                     st.save_current_config();
                     st.config
@@ -3995,11 +4112,11 @@ pub fn run() {
                         }
                     }
                     Some("quit") => {
-                        let _ = state.cmd_tx.send(OutboundPropertyChange {
-                            path: Vec::new(),
-                            prop: "__hw_save_boot".to_string(),
-                            value: JuceVar::Int(1),
-                        });
+                        // Never let the main window close on its own: the hidden tray-menu window
+                        // would keep the process alive headless. Quit the whole app cleanly instead.
+                        api.prevent_close();
+                        let app = window.app_handle().clone();
+                        tauri::async_runtime::spawn(finish_quit(app));
                     }
                     _ => {
                         api.prevent_close();

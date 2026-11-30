@@ -34,6 +34,8 @@ const LB_VIRT_OUTS = [
 
 export function createRoutingView(container, store) {
   let pendingLoudAction = null;
+  let loudModalEl = null;
+  let loudKeyHandler = null;
   let paramBindings = new Map();
   let linkPaths = new Set();
 
@@ -46,39 +48,61 @@ export function createRoutingView(container, store) {
     </div>
 
     <div class="routing-body" id="routingBody"></div>
+  `;
 
-    <!-- "This Could Be Loud!" Safety Modal -->
-    <div class="modal-backdrop" id="loudModal" style="display:none;">
-      <div class="modal-card">
+  const bodyEl = container.querySelector("#routingBody");
+
+  function dismissLoudModal() {
+    pendingLoudAction = null;
+    if (loudKeyHandler) {
+      window.removeEventListener("keydown", loudKeyHandler);
+      loudKeyHandler = null;
+    }
+    if (loudModalEl) {
+      loudModalEl.remove();
+      loudModalEl = null;
+    }
+  }
+
+  function confirmVirtualThru(actionFn) {
+    dismissLoudModal();
+    pendingLoudAction = actionFn;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true">
         <div class="modal-icon">!</div>
         <h3>This Could Be Loud!</h3>
         <p>'VIRTUAL THRU' routes the output from your computer directly to the outputs without any volume control. This could be loud!</p>
         <div class="modal-actions">
-          <button class="action-btn" id="btnLoudCancel">CANCEL</button>
-          <button class="action-btn danger-btn" id="btnLoudConfirm">CONFIRM</button>
+          <button type="button" class="action-btn" id="btnLoudCancel">CANCEL</button>
+          <button type="button" class="action-btn danger-btn" id="btnLoudConfirm">CONFIRM</button>
         </div>
       </div>
-    </div>
-  `;
+    `;
 
-  const bodyEl = container.querySelector("#routingBody");
-  const loudModal = container.querySelector("#loudModal");
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        dismissLoudModal();
+      }
+    };
+    loudKeyHandler = onKey;
+    window.addEventListener("keydown", onKey);
 
-  container.querySelector("#btnLoudCancel").addEventListener("click", () => {
-    pendingLoudAction = null;
-    loudModal.style.display = "none";
-  });
+    backdrop.querySelector("#btnLoudCancel").addEventListener("click", dismissLoudModal);
+    backdrop.querySelector("#btnLoudConfirm").addEventListener("click", () => {
+      const fn = pendingLoudAction;
+      dismissLoudModal();
+      if (fn) fn();
+    });
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) dismissLoudModal();
+    });
 
-  container.querySelector("#btnLoudConfirm").addEventListener("click", () => {
-    const fn = pendingLoudAction;
-    pendingLoudAction = null;
-    loudModal.style.display = "none";
-    if (fn) fn();
-  });
-
-  function confirmVirtualThru(actionFn) {
-    pendingLoudAction = actionFn;
-    loudModal.style.display = "flex";
+    document.body.appendChild(backdrop);
+    loudModalEl = backdrop;
   }
 
   function bind(path, fn) {
@@ -380,6 +404,7 @@ export function createRoutingView(container, store) {
   }
 
   function rebuild() {
+    dismissLoudModal();
     paramBindings.clear();
     linkPaths.clear();
     bodyEl.innerHTML = "";
@@ -388,6 +413,7 @@ export function createRoutingView(container, store) {
 
   store.onSnapshot(rebuild);
   store.onParam((changedPath, prop, value) => {
+    if (prop !== "value") return;
     const k = pathKey(changedPath);
     if (linkPaths.has(k)) {
       rebuild();

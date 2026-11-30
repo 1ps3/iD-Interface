@@ -288,6 +288,7 @@ export function createCompactWidget(rootEl, store, invoke) {
     max: 0,
     muteAtMin: true,
     defaultValue: -35,
+    roundOnSettle: false,
     wheelStep: 1,
     fineWheelStep: 0.5,
     prefixPlus: false,
@@ -297,7 +298,9 @@ export function createCompactWidget(rootEl, store, invoke) {
   let lastActiveVal = -35;
   let isMuted = false;
   let isDragging = false;
+  let dragMoved = false;
   let isScrolling = false;
+  let lastScrollFine = false;
   let scrollSettleTimer = null;
   let dragStartY = 0;
   let dragStartVal = -35;
@@ -503,13 +506,22 @@ export function createCompactWidget(rootEl, store, invoke) {
     }
   }
 
+  function formatDialVal(clean, showDecimal) {
+    const rounded = Math.round(clean);
+    if (showDecimal || (!dialCfg.roundOnSettle && Math.abs(clean - rounded) >= 0.05)) {
+      const s = clean.toFixed(1);
+      return s.endsWith(".0") ? s.slice(0, -2) : s;
+    }
+    return String(rounded);
+  }
+
   function renderDial(val, showDecimal = false) {
     const clamped = Math.max(dialCfg.min, Math.min(dialCfg.max, val));
-    const effective = showDecimal ? clamped : Math.round(clamped);
-    const clean = effective === 0 ? 0 : effective;
+    const effective = showDecimal || !dialCfg.roundOnSettle ? clamped : Math.round(clamped);
+    const clean = Math.abs(effective) < 1e-6 ? 0 : effective;
     currentVal = clean;
     if (!dialCfg.muteAtMin || clean > dialCfg.min) {
-      lastActiveVal = Math.round(clean);
+      lastActiveVal = dialCfg.roundOnSettle ? Math.round(clean) : clean;
     }
 
     const meta = getTargetMeta(activeTarget);
@@ -544,14 +556,13 @@ export function createCompactWidget(rootEl, store, invoke) {
     if (mutedNow) {
       let subLabel = "-∞";
       if (!dialCfg.muteAtMin || clean > dialCfg.min) {
-        const rounded = Math.round(clean);
-        const signed = dialCfg.prefixPlus && rounded > 0 ? `+${rounded}` : String(rounded);
+        const f = formatDialVal(clean, false);
+        const signed = dialCfg.prefixPlus && clean > 0 ? `+${f}` : f;
         subLabel = `${signed} dB`;
       }
       setCenteredVal("MUTE", true, subLabel);
     } else {
-      let formatted = showDecimal ? clean.toFixed(1) : String(Math.round(clean));
-      if (formatted.endsWith(".0")) formatted = formatted.slice(0, -2);
+      const formatted = formatDialVal(clean, showDecimal);
       const str = dialCfg.prefixPlus && clean > 0 ? `+${formatted}` : formatted;
       setCenteredVal(str, false, "");
     }
@@ -559,10 +570,13 @@ export function createCompactWidget(rootEl, store, invoke) {
 
   function pushDial(val, settle = false) {
     const clamped = Math.max(dialCfg.min, Math.min(dialCfg.max, val));
-    const quant = settle ? Math.round(clamped) : Math.round(clamped * 10) / 10;
-    const targetVal = quant === 0 ? 0 : quant;
-    renderDial(targetVal, !settle);
-    const hwVal = Math.round(clamped);
+    const quant =
+      settle && dialCfg.roundOnSettle
+        ? Math.round(clamped)
+        : Math.round(clamped * 10) / 10;
+    const targetVal = Math.abs(quant) < 1e-6 ? 0 : quant;
+    renderDial(targetVal, !settle && dialCfg.roundOnSettle);
+    const hwVal = dialCfg.roundOnSettle ? Math.round(clamped) : targetVal;
     dialCfg.onChange(hwVal === 0 ? 0 : hwVal, settle);
   }
 
@@ -574,6 +588,7 @@ export function createCompactWidget(rootEl, store, invoke) {
     scrollSettleTimer = null;
     isScrolling = false;
     isDragging = true;
+    dragMoved = false;
     dialHit.classList.add("dragging");
     dragStartY = e.clientY;
     dragStartVal = currentVal;
@@ -581,33 +596,62 @@ export function createCompactWidget(rootEl, store, invoke) {
   });
   dialHit.addEventListener("pointermove", (e) => {
     if (!isDragging) return;
+    const dy = dragStartY - e.clientY;
+    if (dy !== 0) dragMoved = true;
     const span = dialCfg.max - dialCfg.min;
     const sens = (span / 210) * (e.shiftKey ? 0.2 : 1);
-    pushDial(dragStartVal + (dragStartY - e.clientY) * sens, false);
+    pushDial(dragStartVal + dy * sens, false);
   });
   function stopDialDrag(e) {
     if (!isDragging) return;
+    const moved = dragMoved;
     isDragging = false;
+    dragMoved = false;
     dialHit.classList.remove("dragging");
     if (dialHit.hasPointerCapture(e.pointerId)) dialHit.releasePointerCapture(e.pointerId);
-    pushDial(currentVal, true);
+    if (!moved) return;
+    let settleVal = currentVal;
+    if (!dialCfg.roundOnSettle) {
+      settleVal =
+        e.shiftKey && dialCfg.fineWheelStep > 0
+          ? Math.round(currentVal / dialCfg.fineWheelStep) * dialCfg.fineWheelStep
+          : Math.round(currentVal);
+    }
+    pushDial(settleVal, true);
   }
   dialHit.addEventListener("pointerup", stopDialDrag);
   dialHit.addEventListener("pointercancel", stopDialDrag);
   dialHit.addEventListener(
     "wheel",
     (e) => {
+      // Shift+wheel arrives as horizontal scroll (deltaY === 0) in Chromium/WebKit
+      const delta = e.deltaY || e.deltaX;
+      if (!delta) return;
       e.preventDefault();
       e.stopPropagation();
       isScrolling = true;
-      const dir = e.deltaY < 0 ? 1 : -1;
-      const step = e.shiftKey ? dialCfg.fineWheelStep : dialCfg.wheelStep;
-      pushDial(currentVal + dir * step, false);
+      lastScrollFine = e.shiftKey;
+      const dir = delta < 0 ? 1 : -1;
+      const fineStep = dialCfg.roundOnSettle ? Math.max(1, dialCfg.fineWheelStep) : dialCfg.fineWheelStep;
+      const step = e.shiftKey ? fineStep : dialCfg.wheelStep;
+      let nextVal;
+      if (!e.shiftKey && dialCfg.wheelStep >= 1 && Math.abs(currentVal - Math.round(currentVal)) >= 0.05) {
+        nextVal = dir > 0 ? Math.floor(currentVal) + dialCfg.wheelStep : Math.ceil(currentVal) - dialCfg.wheelStep;
+      } else {
+        nextVal = currentVal + dir * step;
+      }
+      pushDial(nextVal, false);
       clearTimeout(scrollSettleTimer);
       scrollSettleTimer = setTimeout(() => {
         scrollSettleTimer = null;
         isScrolling = false;
-        if (!isDragging) pushDial(currentVal, true);
+        if (!isDragging) {
+          let settleVal = currentVal;
+          if (!dialCfg.roundOnSettle && lastScrollFine && fineStep > 0) {
+            settleVal = Math.round(currentVal / fineStep) * fineStep;
+          }
+          pushDial(settleVal, true);
+        }
       }, 240);
     },
     { passive: false }
@@ -661,6 +705,10 @@ export function createCompactWidget(rootEl, store, invoke) {
   function selectTarget(id, persist = true) {
     const list = getTargets();
     if (!list.some((t) => t.id === id)) return;
+    // Cancel any pending wheel-settle timer so the previous target's value never writes into the new target
+    clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = null;
+    isScrolling = false;
     activeTarget = id;
     if (id.startsWith("mic")) lastMicTarget = id;
     if (persist) {
@@ -807,6 +855,7 @@ export function createCompactWidget(rootEl, store, invoke) {
         max: 0,
         muteAtMin: true,
         defaultValue: -35,
+        roundOnSettle: false,
         wheelStep: 1,
         fineWheelStep: 0.5,
         prefixPlus: false,
@@ -850,6 +899,7 @@ export function createCompactWidget(rootEl, store, invoke) {
         max: 0,
         muteAtMin: true,
         defaultValue: -35,
+        roundOnSettle: false,
         wheelStep: 1,
         fineWheelStep: 0.5,
         prefixPlus: false,
@@ -901,6 +951,7 @@ export function createCompactWidget(rootEl, store, invoke) {
         max: 75,
         muteAtMin: false,
         defaultValue: 0,
+        roundOnSettle: true,
         wheelStep: 1,
         fineWheelStep: 1,
         prefixPlus: true,
@@ -944,6 +995,7 @@ export function createCompactWidget(rootEl, store, invoke) {
       max: 6,
       muteAtMin: true,
       defaultValue: 0,
+      roundOnSettle: false,
       wheelStep: 1,
       fineWheelStep: 0.5,
       prefixPlus: true,
@@ -1097,12 +1149,13 @@ export function createCompactWidget(rootEl, store, invoke) {
   });
 
   store.onParam((changedPath, prop, _val, isLocal) => {
+    if (prop !== "value") return;
     const ck = pathKey(changedPath);
     // Auto-follow genuine physical hardware knob turns ONLY while Compact Mode is visible
     // and after initial connect/snapshot sync has settled (never hijack on startup or Full Console edits)
     const compactVisible = rootEl.offsetParent !== null;
     const settled = performance.now() - lastSnapshotAt > 1500;
-    if (prop === "value" && !isLocal && compactVisible && settled && !isDragging && !isScrolling) {
+    if (!isLocal && compactVisible && settled && !isDragging && !isScrolling) {
       let autoTarget = null;
       if (
         (store.paths.mainVol && ck === pathKey(store.paths.mainVol)) ||

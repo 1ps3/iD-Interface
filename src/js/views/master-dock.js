@@ -101,6 +101,10 @@ export function createMasterDock(container, store) {
     muteAtMin: true,
     unit: "dB",
     defaultValue: -35,
+    roundOnSettle: false,
+    decimals: 0,
+    wheelStep: 1,
+    fineWheelStep: 0.5,
     onChange(val) {
       if (store.paths.mainVol) store.setParam(store.paths.mainVol, val);
     },
@@ -112,6 +116,10 @@ export function createMasterDock(container, store) {
     muteAtMin: true,
     unit: "dB",
     defaultValue: -35,
+    roundOnSettle: false,
+    decimals: 0,
+    wheelStep: 1,
+    fineWheelStep: 0.5,
     onChange(val) {
       if (store.paths.hp1Vol) store.setParam(store.paths.hp1Vol, val);
     },
@@ -173,9 +181,74 @@ export function createMasterDock(container, store) {
     setWaveSource(waveIdFromMainSrc(v), true);
   });
 
+  let pendingHpLoudModal = null;
+  let pendingHpLoudKeyHandler = null;
+  function dismissHpLoudModal() {
+    if (pendingHpLoudKeyHandler) {
+      window.removeEventListener("keydown", pendingHpLoudKeyHandler);
+      pendingHpLoudKeyHandler = null;
+    }
+    if (pendingHpLoudModal) {
+      pendingHpLoudModal.remove();
+      pendingHpLoudModal = null;
+    }
+  }
+  function confirmHpVirtualThru(onConfirm, onCancel) {
+    dismissHpLoudModal();
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true">
+        <div class="modal-icon">!</div>
+        <h3>This Could Be Loud!</h3>
+        <p>'VIRTUAL THRU' routes the output from your computer directly to Headphones 1 without any mixer volume control. This could be loud!</p>
+        <div class="modal-actions">
+          <button type="button" class="action-btn" id="btnDockLoudCancel">CANCEL</button>
+          <button type="button" class="action-btn danger-btn" id="btnDockLoudConfirm">CONFIRM</button>
+        </div>
+      </div>
+    `;
+    const cancel = () => {
+      dismissHpLoudModal();
+      onCancel();
+    };
+    const confirm = () => {
+      dismissHpLoudModal();
+      onConfirm();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        cancel();
+      }
+    };
+    pendingHpLoudKeyHandler = onKey;
+    window.addEventListener("keydown", onKey);
+    backdrop.querySelector("#btnDockLoudCancel").addEventListener("click", cancel);
+    backdrop.querySelector("#btnDockLoudConfirm").addEventListener("click", confirm);
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) cancel();
+    });
+    document.body.appendChild(backdrop);
+    pendingHpLoudModal = backdrop;
+  }
+
   hp1SrcSel.addEventListener("change", () => {
     const v = Number(hp1SrcSel.value);
-    if (store.paths.hp1Src) store.setParam(store.paths.hp1Src, v);
+    const prev = store.paths.hp1Src ? Number(store.getVal(store.paths.hp1Src, 0)) : 0;
+    if (!store.paths.hp1Src) return;
+    if (v === 3 && prev !== 3) {
+      confirmHpVirtualThru(
+        () => {
+          if (store.paths.hp1Src) store.setParam(store.paths.hp1Src, 3);
+        },
+        () => {
+          hp1SrcSel.value = String(prev);
+        }
+      );
+      return;
+    }
+    store.setParam(store.paths.hp1Src, v);
   });
 
   btnMainMute.addEventListener("click", () => store.toggleParam(store.paths.mainMute));
@@ -197,7 +270,24 @@ export function createMasterDock(container, store) {
 
   function syncAll() {
     const p = store.paths;
-    if (!p.monitorControl) return;
+    if (!p.monitorControl) {
+      dismissHpLoudModal();
+      mainKnob.setMuted(false);
+      hp1Knob.setMuted(false);
+      speakerBtns.forEach((b) => b.classList.remove("active"));
+      btnMainMute.classList.remove("active");
+      btnDim.classList.remove("active");
+      btnMono.classList.remove("active");
+      btnMidSide.classList.remove("active");
+      btnTalkback.classList.remove("active");
+      btnRef.classList.remove("active");
+      btnHp1Mute.classList.remove("active");
+      guardStrip.innerHTML = "";
+      signalStrip.textContent = "OFFLINE";
+      mainSrcSel.innerHTML = "";
+      hp1SrcSel.innerHTML = "";
+      return;
+    }
 
     const mainVol = store.getVal(p.mainVol);
     if (typeof mainVol === "number") mainKnob.setValue(mainVol);
@@ -287,7 +377,8 @@ export function createMasterDock(container, store) {
   }
 
   store.onSnapshot(syncAll);
-  store.onParam((changedPath) => {
+  store.onParam((changedPath, prop) => {
+    if (prop !== "value") return;
     const k = pathKey(changedPath);
     const p = store.paths;
     const watchList = [

@@ -33,11 +33,20 @@ export function createKnob(container, opts = {}) {
   const showUnit = opts.showUnit ?? true;
   const muteSubLabel = opts.muteSubLabel ?? `${min} dB`;
   const defaultValue = opts.defaultValue ?? (centerZero ? 0 : -35);
+  // Double-click target. `defaultValue` is often the live value at build time, so callers can pass
+  // a real factory default (number or function) via `resetValue`.
+  const resetValueOpt = opts.resetValue;
+  const getResetValue = () => {
+    const v = typeof resetValueOpt === "function" ? resetValueOpt() : resetValueOpt;
+    return typeof v === "number" && Number.isFinite(v) ? v : centerZero ? 0 : defaultValue;
+  };
   const sensitivity = opts.sensitivity ?? (max - min) / 240;
   const fineSensitivity = opts.fineSensitivity ?? sensitivity * 0.2;
-  const wheelStep = opts.wheelStep ?? 1;
-  const fineWheelStep = opts.fineWheelStep ?? 0.5;
   const roundOnSettle = opts.roundOnSettle ?? true;
+  const wheelStep = opts.wheelStep ?? 1;
+  // An integer-settling knob cannot step by < 1 without snapping back on settle.
+  const rawFineWheelStep = opts.fineWheelStep ?? (roundOnSettle ? 1 : 0.5);
+  const fineWheelStep = roundOnSettle ? Math.max(1, rawFineWheelStep) : rawFineWheelStep;
   const decimals = opts.decimals ?? (roundOnSettle ? 0 : 1);
   const compact = opts.compact ?? false;
   const showTicks = opts.showTicks ?? true;
@@ -79,7 +88,9 @@ export function createKnob(container, opts = {}) {
   let currentVal = defaultValue;
   let lastActiveVal = defaultValue > min ? defaultValue : -35;
   let isDragging = false;
+  let dragMoved = false;
   let isScrolling = false;
+  let lastScrollFine = false;
   let scrollSettleTimer = null;
   let dragStartY = 0;
   let dragStartVal = defaultValue;
@@ -192,14 +203,19 @@ export function createKnob(container, opts = {}) {
   }
 
   function formatDisplay(val, showDecimal) {
-    const clean = val === 0 ? 0 : val;
+    const clean = Math.abs(val) < 1e-6 ? 0 : val;
     if (formatValue) return formatValue(clean, showDecimal);
     if (showDecimal) {
       const s = clean.toFixed(1);
       return s.endsWith(".0") ? s.slice(0, -2) : s;
     }
     if (decimals > 0) return clean.toFixed(decimals);
-    return String(Math.round(clean));
+    const rounded = Math.round(clean);
+    if (!roundOnSettle && Math.abs(clean - rounded) >= 0.05) {
+      const s = clean.toFixed(1);
+      return s.endsWith(".0") ? s.slice(0, -2) : s;
+    }
+    return String(rounded);
   }
 
   function render(val, showDecimal = false) {
@@ -269,6 +285,7 @@ export function createKnob(container, opts = {}) {
     scrollSettleTimer = null;
     isScrolling = false;
     isDragging = true;
+    dragMoved = false;
     knobHit.classList.add("dragging");
     dragStartY = e.clientY;
     dragStartVal = currentVal;
@@ -279,6 +296,7 @@ export function createKnob(container, opts = {}) {
   knobHit.addEventListener("pointermove", (e) => {
     if (!isDragging || disabled) return;
     const deltaY = dragStartY - e.clientY;
+    if (deltaY !== 0) dragMoved = true;
     if (steps) {
       const startIdx = nearestStepIndex(dragStartVal);
       const pxPerStep = e.shiftKey ? 52 : 30;
@@ -295,12 +313,22 @@ export function createKnob(container, opts = {}) {
 
   function finishDrag(e) {
     if (!isDragging) return;
+    const moved = dragMoved;
     isDragging = false;
+    dragMoved = false;
     knobHit.classList.remove("dragging");
     if (knobHit.hasPointerCapture(e.pointerId)) {
       knobHit.releasePointerCapture(e.pointerId);
     }
-    push(currentVal, true);
+    if (!moved) return;
+    let settleVal = currentVal;
+    if (!steps && !logScale && !roundOnSettle && decimals === 0) {
+      // Half-step knobs (e.g. Main/HP1 Vol): normal drag settles to whole dB, Shift+drag keeps fine step (0.5 dB)
+      settleVal = e.shiftKey && fineWheelStep > 0
+        ? Math.round(currentVal / fineWheelStep) * fineWheelStep
+        : Math.round(currentVal);
+    }
+    push(settleVal, true);
   }
 
   knobHit.addEventListener("pointerup", finishDrag);
@@ -310,10 +338,14 @@ export function createKnob(container, opts = {}) {
     "wheel",
     (e) => {
       if (disabled) return;
+      // Shift+wheel arrives as horizontal scroll (deltaY === 0) in Chromium/WebKit
+      const delta = e.deltaY || e.deltaX;
+      if (!delta) return;
       e.preventDefault();
       e.stopPropagation();
       isScrolling = true;
-      const dir = e.deltaY < 0 ? 1 : -1;
+      lastScrollFine = e.shiftKey;
+      const dir = delta < 0 ? 1 : -1;
       if (steps) {
         const idx = nearestStepIndex(currentVal);
         const nextIdx = Math.max(0, Math.min(steps.length - 1, idx + dir));
@@ -323,7 +355,14 @@ export function createKnob(container, opts = {}) {
         push(fromNorm(toNorm(currentVal) + dir * normStep), false);
       } else {
         const step = e.shiftKey ? fineWheelStep : wheelStep;
-        push(currentVal + dir * step, false);
+        let nextVal;
+        if (!e.shiftKey && wheelStep >= 1 && Math.abs(currentVal - Math.round(currentVal)) >= 0.05) {
+          // Normal scroll from a half-step (e.g. -50.5) lands cleanly on the next whole integer
+          nextVal = dir > 0 ? Math.floor(currentVal) + wheelStep : Math.ceil(currentVal) - wheelStep;
+        } else {
+          nextVal = currentVal + dir * step;
+        }
+        push(nextVal, false);
       }
 
       clearTimeout(scrollSettleTimer);
@@ -331,7 +370,11 @@ export function createKnob(container, opts = {}) {
         scrollSettleTimer = null;
         isScrolling = false;
         if (!isDragging) {
-          push(currentVal, true);
+          let settleVal = currentVal;
+          if (!steps && !logScale && !roundOnSettle && lastScrollFine && fineWheelStep > 0) {
+            settleVal = Math.round(currentVal / fineWheelStep) * fineWheelStep;
+          }
+          push(settleVal, true);
         }
       }, 250);
     },
@@ -346,12 +389,12 @@ export function createKnob(container, opts = {}) {
     isScrolling = false;
     if (muteAtMin) {
       if (currentVal <= min) {
-        push(lastActiveVal > min ? lastActiveVal : defaultValue, true);
+        push(lastActiveVal > min ? lastActiveVal : getResetValue(), true);
       } else {
         push(min, true);
       }
     } else {
-      push(defaultValue, true);
+      push(getResetValue(), true);
     }
   });
 
@@ -377,6 +420,13 @@ export function createKnob(container, opts = {}) {
     },
     isInteracting() {
       return isDragging || isScrolling;
+    },
+    cancelInteraction() {
+      clearTimeout(scrollSettleTimer);
+      scrollSettleTimer = null;
+      isScrolling = false;
+      isDragging = false;
+      knobHit.classList.remove("dragging");
     },
     el: svg,
   };

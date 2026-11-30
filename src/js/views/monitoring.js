@@ -58,6 +58,21 @@ function classifySpeaker(code, idx, total) {
   };
 }
 
+function normSpeakerCode(code) {
+  return String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+// Symmetric left/right partner for LINK L+R EQ editing (null for C, LFE, CS, etc.)
+const SPEAKER_MIRROR = {
+  L: "R", R: "L", LW: "RW", RW: "LW", LS: "RS", RS: "LS", LSS: "RSS", RSS: "LSS",
+  LRS: "RRS", RRS: "LRS", LB: "RB", RB: "LB", LTF: "RTF", RTF: "LTF",
+  LTM: "RTM", RTM: "LTM", LTR: "RTR", RTR: "LTR", LFE1: "LFE2", LFE2: "LFE1",
+};
+
+function mirrorSpeakerCode(code) {
+  return SPEAKER_MIRROR[normSpeakerCode(code)] || null;
+}
+
 function computeLayoutLabel(speakers) {
   let ear = 0;
   let sub = 0;
@@ -757,8 +772,27 @@ export function createMonitoringView(container, store) {
       });
     });
 
-    const getTargetSpeakersForEq = () =>
-      linkLrEq ? speakers.filter((sp) => sp.eqBands.length > 0) : [speakers[selectedSpkIdx]].filter(Boolean);
+    const getTargetSpeakersForEq = () => {
+      const cur = speakers[selectedSpkIdx];
+      if (!cur) return [];
+      if (!linkLrEq) return [cur];
+      // LINK L+R mirrors edits onto the selected speaker's symmetric partner only
+      // (L<->R, LS<->RS, LTF<->RTF, ...), never onto C / LFE or unrelated speakers.
+      const mirrorCode = mirrorSpeakerCode(cur.code);
+      const partner = mirrorCode
+        ? speakers.find((sp) => normSpeakerCode(sp.code) === mirrorCode && sp.eqBands.length > 0)
+        : null;
+      return partner && partner !== cur ? [cur, partner] : [cur];
+    };
+
+    let roomEqRaf = null;
+    const scheduleRoomEqRender = () => {
+      if (roomEqRaf !== null) return;
+      roomEqRaf = requestAnimationFrame(() => {
+        roomEqRaf = null;
+        if (roomViewMode === "eq") renderRoomEq();
+      });
+    };
 
     const setEqBandField = (bandIdx, field, val) => {
       for (const sp of getTargetSpeakersForEq()) {
@@ -974,8 +1008,14 @@ export function createMonitoringView(container, store) {
 
       rtBandFillEls.forEach((el, j) => {
         const bs = bandsState[j];
-        const show = bs && bs.t !== 11 && Math.abs(bs.g) > 0.05;
-        el.setAttribute("d", `${bandPts[j].join(" ")} L520 75 L0 75 Z`);
+        const pts = bandPts[j];
+        if (!bs || !pts) {
+          el.setAttribute("d", "");
+          el.setAttribute("fill-opacity", "0");
+          return;
+        }
+        const show = bs.t !== 11 && Math.abs(bs.g) > 0.05;
+        el.setAttribute("d", `${pts.join(" ")} L520 75 L0 75 Z`);
         el.setAttribute("fill-opacity", show ? (j === selectedEqBandIdx ? "0.18" : "0.07") : "0");
       });
 
@@ -1147,8 +1187,11 @@ export function createMonitoringView(container, store) {
       [s.muteP, s.soloP, s.trimP, s.dlyOnP, s.dlyP].forEach((p) => bind(p, onSpkChange));
       s.eqBands.forEach((b) => {
         [b.tP, b.fP, b.gP, b.qP].forEach((p) =>
-          bind(p, () => {
-            if (roomViewMode === "eq") renderRoomEq();
+          bind(p, (_v, isLocal) => {
+            // Local edits already redraw themselves; re-rendering here would replace the
+            // slider being dragged (killing the drag after one step). Only remote changes re-render.
+            if (isLocal || roomViewMode !== "eq") return;
+            scheduleRoomEqRender();
           })
         );
       });
@@ -1160,9 +1203,10 @@ export function createMonitoringView(container, store) {
   }
 
   store.onSnapshot(rebuildRoomTune);
-  store.onParam((changedPath, prop, value) => {
+  store.onParam((changedPath, prop, value, isLocal) => {
+    if (prop !== "value") return;
     const cbs = paramBindings.get(pathKey(changedPath));
-    if (cbs) cbs.forEach((fn) => fn(value));
+    if (cbs) cbs.forEach((fn) => fn(value, Boolean(isLocal)));
   });
 
   store.onMeters((mf) => {

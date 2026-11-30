@@ -1357,12 +1357,14 @@ fn crosspoints_to_vol_pan(gl: f64, gr: f64) -> (f64, i32) {
         return (gr.clamp(-128.0, 6.0), 64);
     }
     let vol = gl.max(gr).clamp(-128.0, 6.0);
+    // Exact inverse of `vol_pan_to_crosspoints` (linear pan law: quiet side = vol + 20*log10(1 - |p|))
     let diff = gr - gl;
-    let pan = if diff.abs() < 0.25 {
-        0
+    let p = if diff < 0.0 {
+        10f64.powf(diff / 20.0) - 1.0
     } else {
-        (diff * 3.0).round().clamp(-64.0, 64.0) as i32
+        1.0 - 10f64.powf(-diff / 20.0)
     };
+    let pan = (p * 64.0).round().clamp(-64.0, 64.0) as i32;
     (vol, pan)
 }
 
@@ -1778,9 +1780,11 @@ pub fn build_direct_context(
         let comp_idx = ch_children.len();
         let comp_p = [ch_p.as_slice(), &[comp_idx]].concat();
         let raw_atk = hw_get_u16(dev, ENT_DSP, 0x00, ch, 60);
-        let atk = if (1..=1500).contains(&raw_atk) { (raw_atk as f64) / 6.0 } else { 10.0 };
+        // Accept the same raw range we write (ms*6 clamped to 20..60000) so long attack/release
+        // settings survive a reconnect instead of falling back to defaults.
+        let atk = if (1..=60000).contains(&raw_atk) { (raw_atk as f64) / 6.0 } else { 10.0 };
         let raw_rel = hw_get_u16(dev, ENT_DSP, 0x01, ch, 600);
-        let rel = if (60..=6000).contains(&raw_rel) { (raw_rel as f64) / 6.0 } else { 100.0 };
+        let rel = if (1..=60000).contains(&raw_rel) { (raw_rel as f64) / 6.0 } else { 100.0 };
         let raw_thresh = hw_get_q88(dev, ENT_DSP, 0x02, ch, 0.0);
         let thresh = if (-60.5..=0.5).contains(&raw_thresh) { raw_thresh.clamp(-60.0, 0.0) } else { 0.0 };
         let raw_ratio = hw_get_q88(dev, ENT_DSP, 0x03, ch, 2.0);
@@ -2361,6 +2365,27 @@ pub fn build_direct_context(
             }
         }
     }
+    // Polarity and EQ bypass live only inside DSP filter coefficients and can't be read back, so
+    // re-assert the saved session state on every connect (the iD may have booted from an older
+    // flash Boot State, which would otherwise leave audio out of sync with what the UI shows).
+    {
+        let tree_snap = ctx.tree.clone();
+        let mut chans: Vec<u8> = ctx.input_dsp_paths.keys().copied().collect();
+        chans.sort_unstable();
+        for ch in chans {
+            let Some(dsp) = ctx.input_dsp_paths.get(&ch).cloned() else {
+                continue;
+            };
+            if let Some(pol_p) = dsp.polarity.as_ref() {
+                if tree_i32(&tree_snap, pol_p, 0) != 0 {
+                    write_param_to_hardware(dev, &mut ctx, &tree_snap, pol_p, &JuceVar::Int(1));
+                }
+            }
+            if dsp_editable && settings.eq_bypass.get(&ch).copied() == Some(1) {
+                write_param_to_hardware(dev, &mut ctx, &tree_snap, &dsp.eq_byps, &JuceVar::Int(1));
+            }
+        }
+    }
     // Seed watched front-panel registers with initial hardware values
     let _ = poll_watched_front_panel(dev, &mut ctx, true);
     ctx
@@ -2492,9 +2517,12 @@ pub fn write_param_to_hardware(
     match binding {
         HwBinding::SampleRate => {
             if let Some(sr) = value.as_i64() {
-                let _ = dev.set_sample_rate(sr as u32);
-                ctx.sample_rate = sr as u32;
-                ctx.sr_guard = ctx.sr_guard.map(|(_, until)| (sr as u32, until));
+                // Only commit the new rate if the driver accepted it (e.g. 192k can be refused
+                // while clocked from optical); otherwise the poll corrects the UI.
+                if dev.set_sample_rate(sr as u32).is_ok() {
+                    ctx.sample_rate = sr as u32;
+                    ctx.sr_guard = ctx.sr_guard.map(|(_, until)| (sr as u32, until));
+                }
             }
         }
         HwBinding::ClockSource => {
@@ -2913,7 +2941,12 @@ pub fn poll_hardware_events(
 ) -> Result<Vec<(Vec<usize>, JuceVar)>, u32> {
     let mut updates = Vec::new();
     for _ in 0..8 {
-        let ev = dev.vendor_in(BREQ_EVENT_POLL, ENT_SYSTEM, 0x0000, 4)?;
+        let ev = match dev.vendor_in(BREQ_EVENT_POLL, ENT_SYSTEM, 0x0000, 4) {
+            Ok(ev) => ev,
+            // Events already pulled off the hardware FIFO must not be discarded on a later NAK
+            Err(e) if updates.is_empty() => return Err(e),
+            Err(_) => break,
+        };
         if ev.len() < 4 || (ev[0] == 0xFF && ev[3] == 0xFF) {
             break;
         }
@@ -2924,20 +2957,34 @@ pub fn poll_hardware_events(
         let Some(path) = ctx.hw_to_path.get(&key) else {
             continue;
         };
-        let Some(binding) = ctx.path_to_hw.get(path) else {
-            continue;
-        };
+        let binding = ctx.path_to_hw.get(path);
         let new_val = match binding {
-            HwBinding::MonitorVol | HwBinding::MonitorQ88(_) | HwBinding::Hp1Vol | HwBinding::InputGain { .. } | HwBinding::InputTrim { .. } | HwBinding::OutputVol { .. } => {
-                let db = hw_get_q88(dev, entity, cs, ch, -128.0);
+            Some(
+                HwBinding::MonitorVol
+                | HwBinding::MonitorQ88(_)
+                | HwBinding::Hp1Vol
+                | HwBinding::InputGain { .. }
+                | HwBinding::InputTrim { .. }
+                | HwBinding::OutputVol { .. },
+            ) => {
+                // A NAK/short read right after an event must never push -128 dB to the UI
+                let Some(db) = hw_try_q88(dev, entity, cs, ch) else {
+                    continue;
+                };
                 ctx.last_watched.insert(key, i16::from_le_bytes(db_to_q88(db)) as i32);
                 JuceVar::Double(db)
             }
-            HwBinding::Hp1Src => {
-                let raw = hw_get_u8(dev, entity, cs, ch, 0x2B);
+            Some(HwBinding::Hp1Src) => {
+                let Some(raw) = dev
+                    .vendor_in(BREQ_PARAM, entity, ((cs as u16) << 8) | (ch as u16), 1)
+                    .ok()
+                    .and_then(|b| b.first().copied())
+                else {
+                    continue;
+                };
                 JuceVar::Int(hw_out_src_to_ui(raw, true))
             }
-            HwBinding::SampleRate => {
+            Some(HwBinding::SampleRate) => {
                 let live_sr = dev
                     .get_sample_rate()
                     .or_else(|| {
@@ -2959,12 +3006,27 @@ pub fn poll_hardware_events(
                 ctx.sample_rate = live_sr;
                 JuceVar::Int(live_sr as i32)
             }
-            HwBinding::DspOrder { .. } => {
-                let hw_v = hw_get_u8(dev, entity, cs, ch, 1);
+            Some(HwBinding::DspOrder { .. }) => {
+                let Some(hw_v) = dev
+                    .vendor_in(BREQ_PARAM, entity, ((cs as u16) << 8) | (ch as u16), 1)
+                    .ok()
+                    .and_then(|b| b.first().copied())
+                else {
+                    continue;
+                };
                 JuceVar::Int(if hw_v == 0 { 1 } else { 0 })
             }
+            // Generic boolean/enum registers (also covers read-only registers such as SmartGain
+            // Status that are watched via `hw_to_path` but have no writable binding).
             _ => {
-                let v = hw_get_u8(dev, entity, cs, ch, 0) as i32;
+                let Some(raw) = dev
+                    .vendor_in(BREQ_PARAM, entity, ((cs as u16) << 8) | (ch as u16), 1)
+                    .ok()
+                    .and_then(|b| b.first().copied())
+                else {
+                    continue;
+                };
+                let v = raw as i32;
                 let prev = ctx.last_watched.insert(key, v);
                 if prev == Some(v) {
                     continue;
@@ -3160,6 +3222,22 @@ pub fn poll_hardware_meters(dev: &TusbDevice<'_>) -> Result<MeterFrame, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixer_pan_roundtrips_through_crosspoints() {
+        // Every UI pan value must read back identically after a hardware Q8.8 write/read cycle,
+        // otherwise pan drifts toward centre on every reconnect.
+        for vol in [0.0_f64, -6.0, -18.0] {
+            for pan in -64..=64 {
+                let (gl, gr) = vol_pan_to_crosspoints(vol, pan, false);
+                let gl_q = q88_to_db(&db_to_q88(gl));
+                let gr_q = q88_to_db(&db_to_q88(gr));
+                let (v_back, p_back) = crosspoints_to_vol_pan(gl_q, gr_q);
+                assert_eq!(p_back, pan, "pan {pan} at {vol} dB read back as {p_back}");
+                assert!((v_back - vol).abs() < 0.01, "vol {vol} read back as {v_back}");
+            }
+        }
+    }
 
     #[test]
     fn q88_db_roundtrip() {

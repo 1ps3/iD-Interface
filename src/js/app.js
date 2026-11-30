@@ -45,13 +45,16 @@ document.addEventListener(
   (e) => {
     const el = e.target?.closest?.('input[type="range"]');
     if (!el || el.disabled) return;
+    // Shift+wheel arrives as horizontal scroll (deltaY === 0) in Chromium/WebKit
+    const delta = e.deltaY || e.deltaX;
+    if (!delta) return;
     e.preventDefault();
     e.stopPropagation();
     const min = el.min !== "" ? Number(el.min) : 0;
     const max = el.max !== "" ? Number(el.max) : 100;
     const nativeStep = el.step && el.step !== "any" ? Number(el.step) : 1;
     const deltaStep = e.shiftKey ? nativeStep : Math.max(1, nativeStep);
-    const dir = e.deltaY < 0 ? 1 : -1;
+    const dir = delta < 0 ? 1 : -1;
     const cur = Number(el.value);
     let next = Math.max(min, Math.min(max, cur + dir * deltaStep));
     next = !e.shiftKey && deltaStep === 1 ? Math.round(next) : Math.round(next * 100) / 100;
@@ -534,15 +537,23 @@ function showTopbarUpdateBadge(res) {
     if (pill.disabled) return;
     pill.disabled = true;
     pill.textContent = "UPDATING…";
+    const restorePill = () => {
+      pill.disabled = false;
+      pill.textContent = `UPDATE v${res.latestVersion}`;
+    };
     try {
-      await invoke("install_app_update", {
+      const outcome = await invoke("install_app_update", {
         portableUrl: res.portableUrl || "",
         setupUrl: res.setupUrl || "",
         fallbackUrl: res.downloadUrl || res.releaseUrl || "",
       });
+      if (outcome === "browser") {
+        restorePill();
+      } else {
+        setTimeout(restorePill, 3500);
+      }
     } catch {
-      pill.disabled = false;
-      pill.textContent = `UPDATE v${res.latestVersion}`;
+      restorePill();
       invoke("open_external_url", { url: res.downloadUrl || res.releaseUrl }).catch(() => {});
     }
   });
