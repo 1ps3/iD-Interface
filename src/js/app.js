@@ -3,7 +3,7 @@
 import { store, pathKey } from "./store.js";
 import { applyThemeToDocument } from "./themes.js";
 import { checkForGithubUpdate } from "./updater.js";
-import { initCustomSelects, openCustomMenu } from "./components/select.js";
+import { initCustomSelects, openCustomMenu, closeCustomMenu } from "./components/select.js";
 import { createCompactWidget } from "./views/compact.js";
 import { createMasterDock } from "./views/master-dock.js";
 import { createMixerView } from "./views/mixer.js";
@@ -434,9 +434,61 @@ wireTelemetryDropdown(srPill, () => store.paths.sampleRate, FALLBACK_SR);
 wireTelemetryDropdown(bufPill, () => store.paths.bufferSize, FALLBACK_BUF);
 wireTelemetryDropdown(clkPill, () => store.paths.clockSource, FALLBACK_CLK, true);
 
+let activeEngine = "direct_usb";
+
+brandModel.addEventListener("mousedown", (e) => e.stopPropagation());
+brandModel.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (activeEngine !== "direct_usb") return;
+  const list = store.devices || [];
+  if (list.length <= 1) return;
+  const active = store.getActiveDeviceEntry();
+  const opts = list.map((d) => ({
+    value: d.id,
+    name: d.displayName,
+  }));
+  openCustomMenu(brandModel, opts, active?.id ?? "", async (val) => {
+    if (val && val !== active?.id) {
+      closeCustomMenu();
+      try {
+        await mixerView?.flushWorkingScene?.();
+      } catch {}
+      await store.selectDevice(String(val));
+    }
+  });
+});
+
 function syncTopbar() {
-  const devName = store.connected ? store.getDeviceName() : "";
-  brandModel.textContent = devName || "NO DEVICE";
+  const isDirect = activeEngine === "direct_usb";
+  const activeDev = isDirect ? store.getActiveDeviceEntry() : null;
+  const devName = store.connected ? (activeDev?.displayName || store.getDeviceName()) : "";
+  const multi = isDirect && (store.devices?.length || 0) > 1;
+  brandModel.classList.toggle("is-switcher", multi);
+  brandModel.tabIndex = multi ? 0 : -1;
+  brandModel.title = multi
+    ? `Switch Audient MK3 Interface (${store.devices.length} connected)`
+    : (devName ? `Connected: ${devName}` : "No Audient MK3 Interface Connected");
+  if (multi) {
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = devName || "NO DEVICE";
+    const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    chev.setAttribute("class", "brand-chev");
+    chev.setAttribute("width", "9");
+    chev.setAttribute("height", "9");
+    chev.setAttribute("viewBox", "0 0 12 12");
+    chev.setAttribute("fill", "none");
+    chev.setAttribute("stroke", "currentColor");
+    chev.setAttribute("stroke-width", "1.8");
+    chev.setAttribute("stroke-linecap", "round");
+    chev.setAttribute("stroke-linejoin", "round");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M3 4.5L6 7.5L9 4.5");
+    chev.appendChild(path);
+    brandModel.replaceChildren(labelSpan, chev);
+  } else {
+    brandModel.textContent = devName || "NO DEVICE";
+  }
+
   const sr = store.getOptionLabel(store.paths.sampleRate, "—");
   const buf = store.getOptionLabel(store.paths.bufferSize, "—").replace(" Samples", " smp");
   const clk = store.getOptionLabel(store.paths.clockSource, "—");
@@ -519,10 +571,12 @@ let activeEngineLabel = "Direct USB (No ADM)";
 window.__TAURI__?.event?.listen("backend-info", (e) => {
   const info = e.payload;
   if (!info) return;
-  activeEngineLabel = info.activeEngine === "direct_usb" ? "Direct USB (No ADM)" : "Audient Device Manager";
+  activeEngine = info.activeEngine || "direct_usb";
+  activeEngineLabel = activeEngine === "direct_usb" ? "Direct USB (No ADM)" : "Audient Device Manager";
   if (topbarDot) {
     topbarDot.title = store.connected ? `Connected via ${activeEngineLabel}` : `Waiting for ${activeEngineLabel}…`;
   }
+  syncTopbar();
 });
 function showTopbarUpdateBadge(res) {
   const rightBar = document.querySelector(".topbar-right");
@@ -567,10 +621,12 @@ invoke("get_backend_info")
     if (info.appVersion) appVersion = info.appVersion;
     document.documentElement.dataset.platform = info.platform || (isMacOS ? "macos" : "windows");
     syncCloseBtnTitles(getSavedCloseAction());
-    activeEngineLabel = info.activeEngine === "direct_usb" ? "Direct USB (No ADM)" : "Audient Device Manager";
+    activeEngine = info.activeEngine || "direct_usb";
+    activeEngineLabel = activeEngine === "direct_usb" ? "Direct USB (No ADM)" : "Audient Device Manager";
     if (topbarDot) {
       topbarDot.title = store.connected ? `Connected via ${activeEngineLabel}` : `Waiting for ${activeEngineLabel}…`;
     }
+    syncTopbar();
     // Silent non-blocking background update check 4s after launch
     setTimeout(async () => {
       const res = await checkForGithubUpdate(appVersion, isMacOS);
@@ -582,6 +638,7 @@ invoke("get_backend_info")
   .catch(() => {});
 
 store.onStatus((connected) => {
+  closeCustomMenu();
   topbarDot?.classList.toggle("connected", connected);
   if (topbarDot) {
     topbarDot.title = connected ? `Connected via ${activeEngineLabel}` : `Waiting for ${activeEngineLabel}…`;
@@ -590,6 +647,11 @@ store.onStatus((connected) => {
 });
 
 store.onSnapshot(() => {
+  closeCustomMenu();
+  syncTopbar();
+});
+
+store.onDevices(() => {
   syncTopbar();
 });
 

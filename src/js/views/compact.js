@@ -815,6 +815,7 @@ export function createCompactWidget(rootEl, store, invoke) {
   function rebuild() {
     bindings.clear();
     const meta = getTargetMeta(activeTarget);
+    activeTarget = meta.id;
     const pal = getPalette(meta.kind, ledMode);
     const p = store.paths;
 
@@ -1141,9 +1142,30 @@ export function createCompactWidget(rootEl, store, invoke) {
 
   store.onSnapshot(() => {
     lastSnapshotAt = performance.now();
-    if (savedTarget && getTargets().some((t) => t.id === savedTarget) && activeTarget !== savedTarget) {
+    // Cancel any in-flight drag or wheel-settle timer so an old device's value can never write to the new one
+    clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = null;
+    isScrolling = false;
+    isDragging = false;
+    dragMoved = false;
+    dialHit.classList.remove("dragging");
+    // Reset stale meter & waveform history from the previous device
+    smoothL = -128;
+    smoothR = -128;
+    renderMeterLevels(-128, -128);
+    compactWave?.clear();
+    // Validate activeTarget & lastMicTarget against the newly connected device's topology
+    const list = getTargets();
+    if (savedTarget && list.some((t) => t.id === savedTarget) && activeTarget !== savedTarget) {
       activeTarget = savedTarget;
-      if (activeTarget.startsWith("mic")) lastMicTarget = activeTarget;
+    }
+    if (!list.some((t) => t.id === activeTarget)) {
+      activeTarget = list[0]?.id || "main";
+    }
+    if (activeTarget.startsWith("mic")) {
+      lastMicTarget = activeTarget;
+    } else if (!list.some((t) => t.id === lastMicTarget)) {
+      lastMicTarget = list.find((t) => t.kind === "mic")?.id || "mic1";
     }
     rebuild();
   });

@@ -2,13 +2,14 @@ mod direct_usb;
 mod valuetree;
 
 use direct_usb::{
-    build_direct_context, is_driver_dll_available, load_boot_state, poll_hardware_events,
-    poll_hardware_meters, poll_watched_front_panel, save_boot_state, write_fn_key_mode,
-    write_param_batch_to_hardware, BackendInfo, BackendMode, DirectUsbSettings, TusbApi,
+    build_direct_context_for_device, is_driver_dll_available, load_boot_state,
+    poll_hardware_events, poll_hardware_meters, poll_watched_front_panel, save_boot_state,
+    write_fn_key_mode, write_param_batch_to_hardware, BackendInfo, BackendMode,
+    DirectUsbSettings, TusbApi, UsbDeviceInfo,
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +97,25 @@ struct SavedWindowLayout {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+struct DeviceProfileConfig {
+    direct_usb: DirectUsbSettings,
+    custom_fn_mode: CustomFnMode,
+    nickname: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceListEntry {
+    id: String,
+    model: String,
+    nickname: String,
+    display_name: String,
+    engine: String,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct PersistedConfig {
     backend_mode: BackendMode,
     custom_fn_mode: CustomFnMode,
@@ -104,6 +124,8 @@ struct PersistedConfig {
     buffer_size: Option<i32>,
     clock_source: Option<i32>,
     direct_usb: DirectUsbSettings,
+    selected_device_id: Option<String>,
+    devices: BTreeMap<String, DeviceProfileConfig>,
     ui_prefs: serde_json::Value,
     window_layout: SavedWindowLayout,
 }
@@ -171,6 +193,7 @@ struct AdmStore {
     room_byps_path: Option<Vec<usize>>,
     mic1_mute_path: Option<Vec<usize>>,
     mic2_mute_path: Option<Vec<usize>>,
+    mic_mute_paths: Vec<Vec<usize>>,
     hp1_mute_path: Option<Vec<usize>>,
     main_mute_path: Option<Vec<usize>>,
     main_vol_path: Option<Vec<usize>>,
@@ -183,8 +206,11 @@ struct AdmStore {
     prev_main_vol_before_ref: Option<f64>,
     last_fn_active: Option<bool>,
     last_fn_scene_trigger: Option<std::time::Instant>,
-    /// (device serial, last live Direct USB tree) stashed on unplug so a hot-plug can restore the session
-    last_direct_tree: Option<(String, ValueTreeNode)>,
+    /// Per-device last live Direct USB trees stashed on unplug so a hot-plug can restore the session
+    last_direct_trees: HashMap<String, ValueTreeNode>,
+    active_device_id: String,
+    pending_switch_id: Option<String>,
+    available_devices: Vec<UsbDeviceInfo>,
     custom_fn_mode: CustomFnMode,
     config: PersistedConfig,
     startup_restored: bool,
@@ -194,7 +220,14 @@ struct AdmStore {
 
 impl AdmStore {
     fn new(config_path: Option<PathBuf>) -> Self {
-        let cfg = load_config(&config_path);
+        let mut cfg = load_config(&config_path);
+        let active_device_id = cfg.selected_device_id.clone().unwrap_or_default();
+        if !active_device_id.is_empty() {
+            if let Some(existing) = cfg.devices.get(&active_device_id).cloned() {
+                cfg.direct_usb = existing.direct_usb;
+                cfg.custom_fn_mode = existing.custom_fn_mode;
+            }
+        }
         let custom_fn_mode = cfg.custom_fn_mode;
         Self {
             connected: false,
@@ -218,6 +251,7 @@ impl AdmStore {
             room_byps_path: None,
             mic1_mute_path: None,
             mic2_mute_path: None,
+            mic_mute_paths: Vec::new(),
             hp1_mute_path: None,
             main_mute_path: None,
             main_vol_path: None,
@@ -230,7 +264,10 @@ impl AdmStore {
             prev_main_vol_before_ref: None,
             last_fn_active: None,
             last_fn_scene_trigger: None,
-            last_direct_tree: None,
+            last_direct_trees: HashMap::new(),
+            active_device_id,
+            pending_switch_id: None,
+            available_devices: Vec::new(),
             custom_fn_mode,
             config: cfg,
             startup_restored: false,
@@ -239,13 +276,116 @@ impl AdmStore {
         }
     }
 
-    fn save_current_config(&self) {
+    fn save_current_config(&mut self) {
+        if !self.active_device_id.is_empty() {
+            let entry = self
+                .config
+                .devices
+                .entry(self.active_device_id.clone())
+                .or_default();
+            entry.direct_usb = self.config.direct_usb.clone();
+            entry.custom_fn_mode = self.custom_fn_mode;
+        }
         save_config(&self.config_path, &self.config);
+    }
+
+    fn switch_active_device_profile(&mut self, device_id: &str) {
+        if device_id.is_empty() {
+            return;
+        }
+        // Already on this device's profile: sync in-place without clobbering unsaved
+        // in-memory mixer_vols / mixer_pans / comp_blend.
+        if self.active_device_id == device_id && self.config.devices.contains_key(device_id) {
+            self.config.selected_device_id = Some(device_id.to_string());
+            self.prev_main_vol_before_ref = None;
+            self.last_fn_active = None;
+            self.save_current_config();
+            return;
+        }
+        // Save outgoing active device state into its per-device profile slot
+        if !self.active_device_id.is_empty() && self.active_device_id != device_id {
+            let prev_entry = self
+                .config
+                .devices
+                .entry(self.active_device_id.clone())
+                .or_default();
+            prev_entry.direct_usb = self.config.direct_usb.clone();
+            prev_entry.custom_fn_mode = self.custom_fn_mode;
+        }
+
+        let is_first_migration = self.config.devices.is_empty() && self.config.direct_usb.initialized;
+        if let Some(existing) = self.config.devices.get(device_id).cloned() {
+            self.config.direct_usb = existing.direct_usb;
+            self.custom_fn_mode = existing.custom_fn_mode;
+            self.config.custom_fn_mode = existing.custom_fn_mode;
+        } else if is_first_migration {
+            // Seamlessly migrate legacy single-device config to this device's per-device slot
+            let migrated = DeviceProfileConfig {
+                direct_usb: self.config.direct_usb.clone(),
+                custom_fn_mode: self.custom_fn_mode,
+                nickname: String::new(),
+            };
+            self.config.devices.insert(device_id.to_string(), migrated);
+        } else {
+            // Brand-new secondary device starts clean without inheriting another model's settings
+            self.config.direct_usb = DirectUsbSettings::default();
+            self.custom_fn_mode = CustomFnMode::None;
+            self.config.custom_fn_mode = CustomFnMode::None;
+            self.config
+                .devices
+                .insert(device_id.to_string(), DeviceProfileConfig::default());
+        }
+
+        self.active_device_id = device_id.to_string();
+        self.config.selected_device_id = Some(device_id.to_string());
+        self.prev_main_vol_before_ref = None;
+        self.last_fn_active = None;
+        self.save_current_config();
+    }
+
+    fn device_list_entries(&self) -> Vec<DeviceListEntry> {
+        let mut model_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for d in &self.available_devices {
+            *model_counts.entry(d.model.clone()).or_insert(0) += 1;
+        }
+        let mut seen_idx: BTreeMap<String, usize> = BTreeMap::new();
+        self.available_devices
+            .iter()
+            .map(|d| {
+                let nick = self
+                    .config
+                    .devices
+                    .get(&d.id)
+                    .map(|p| p.nickname.trim().to_string())
+                    .unwrap_or_default();
+                let count = model_counts.get(&d.model).copied().unwrap_or(1);
+                let num = {
+                    let c = seen_idx.entry(d.model.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                let display_name = if !nick.is_empty() {
+                    nick.clone()
+                } else if count > 1 {
+                    format!("{} #{}", d.model, num)
+                } else {
+                    d.model.clone()
+                };
+                DeviceListEntry {
+                    id: d.id.clone(),
+                    model: d.model.clone(),
+                    nickname: nick,
+                    display_name,
+                    engine: d.engine.clone(),
+                    active: d.id == self.active_device_id,
+                }
+            })
+            .collect()
     }
 
     fn record_engine_setting(&mut self, path: &[usize], value: &JuceVar) {
         // Keep ADM settings owned by ADM and Direct USB settings owned by Direct USB.
-        if self.config.backend_mode != BackendMode::DirectUsb {
+        if self.config.backend_mode != BackendMode::DirectUsb || self.pending_switch_id.is_some() {
             return;
         }
         let mut dirty = false;
@@ -342,13 +482,22 @@ impl AdmStore {
                         return Some(SoftUpdate::MixerLink(format!("{bus}:{pair}"), v));
                     }
                     if rel.len() == 5 && rel[3].0.tag == "Channel" {
+                        let mix_node = rel[1].0;
+                        let pair_child_idx = rel[2].1;
                         let ch_node = rel[3].0;
                         let side = ch_node
                             .props
                             .get("index")
                             .and_then(|v| v.as_i64())
                             .map(|n| n as usize)?;
-                        let src = pair * 2 + side;
+                        let preceding_chs: usize = mix_node
+                            .children
+                            .iter()
+                            .take(pair_child_idx)
+                            .filter(|n| n.tag == "Pair")
+                            .map(|p| p.children.iter().filter(|c| c.tag == "Channel").count())
+                            .sum();
+                        let src = preceding_chs + side;
                         let key = format!("{bus}:{src}");
                         match param_name {
                             "Mute" => {
@@ -515,7 +664,14 @@ impl AdmStore {
     #[allow(dead_code)]
     fn custom_fn_is_active(&self) -> bool {
         match self.custom_fn_mode {
-            CustomFnMode::MuteMics | CustomFnMode::MuteMic1 => self.get_int_val(&self.mic1_mute_path) != 0,
+            CustomFnMode::MuteMics => {
+                !self.mic_mute_paths.is_empty()
+                    && self
+                        .mic_mute_paths
+                        .iter()
+                        .all(|p| self.get_int_val(&Some(p.clone())) != 0)
+            }
+            CustomFnMode::MuteMic1 => self.get_int_val(&self.mic1_mute_path) != 0,
             CustomFnMode::MuteMic2 => self.get_int_val(&self.mic2_mute_path) != 0,
             CustomFnMode::MuteHeadphones => self.get_int_val(&self.hp1_mute_path) != 0,
             CustomFnMode::SwapSpkHp => {
@@ -524,15 +680,18 @@ impl AdmStore {
             CustomFnMode::MidSide => self.get_int_val(&self.mid_side_path) != 0,
             CustomFnMode::RefLevel => self.prev_main_vol_before_ref.is_some(),
             CustomFnMode::GlobalMute => self.get_int_val(&self.global_mute_path) != 0,
-            CustomFnMode::BypassDsp => self.dsp_bypass_paths.iter().all(|p| {
-                self.root
-                    .as_ref()
-                    .and_then(|r| r.get_path(p))
-                    .and_then(|n| n.props.get("value"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                    != 0
-            }),
+            CustomFnMode::BypassDsp => {
+                !self.dsp_bypass_paths.is_empty()
+                    && self.dsp_bypass_paths.iter().all(|p| {
+                        self.root
+                            .as_ref()
+                            .and_then(|r| r.get_path(p))
+                            .and_then(|n| n.props.get("value"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            != 0
+                    })
+            }
             CustomFnMode::ToggleScene1
             | CustomFnMode::ToggleScene2
             | CustomFnMode::ToggleScene3
@@ -560,10 +719,10 @@ impl AdmStore {
         match self.custom_fn_mode {
             CustomFnMode::None => {}
             CustomFnMode::MuteMics => {
-                let p1 = self.mic1_mute_path.clone();
-                let p2 = self.mic2_mute_path.clone();
-                set_val(&mut self.root, p1, JuceVar::Int(bit));
-                set_val(&mut self.root, p2, JuceVar::Int(bit));
+                let paths = self.mic_mute_paths.clone();
+                for tp in paths {
+                    set_val(&mut self.root, Some(tp), JuceVar::Int(bit));
+                }
             }
             CustomFnMode::MuteMic1 => {
                 let p1 = self.mic1_mute_path.clone();
@@ -707,6 +866,7 @@ impl AdmStore {
         self.room_byps_path = None;
         self.mic1_mute_path = None;
         self.mic2_mute_path = None;
+        self.mic_mute_paths.clear();
         self.hp1_mute_path = None;
         self.main_mute_path = None;
         self.main_vol_path = None;
@@ -817,36 +977,37 @@ impl AdmStore {
                             in_path.push(in_idx);
                             self.show_trim_path = find_param_path(&tree, &in_path, "Trim");
                             if let Some(in_node) = tree.get_path(&in_path) {
-                                for ch_idx in [0i64, 1i64] {
-                                    if let Some(ci) = find_child_idx(in_node, |c| {
-                                        c.tag == "Channel"
-                                            && c.props.get("index").and_then(|v| v.as_i64())
-                                                == Some(ch_idx)
-                                    }) {
-                                        let mut p = in_path.clone();
-                                        p.push(ci);
+                                for (ci, ch_node) in in_node.children.iter().enumerate() {
+                                    if ch_node.tag != "Channel" {
+                                        continue;
+                                    }
+                                    let Some(ch_idx) = ch_node.props.get("index").and_then(|v| v.as_i64()) else {
+                                        continue;
+                                    };
+                                    let mut p = in_path.clone();
+                                    p.push(ci);
+                                    if let Some(mp) = find_param_path(&tree, &p, "Mute") {
                                         if ch_idx == 0 {
-                                            self.mic1_mute_path = find_param_path(&tree, &p, "Mute");
-                                        } else {
-                                            self.mic2_mute_path = find_param_path(&tree, &p, "Mute");
+                                            self.mic1_mute_path = Some(mp.clone());
+                                        } else if ch_idx == 1 {
+                                            self.mic2_mute_path = Some(mp.clone());
                                         }
-                                        if let Some(ch_node) = tree.get_path(&p) {
-                                            if let Some(eq_i) = find_child_idx(ch_node, |c| c.tag == "EQ") {
-                                                let mut eq_p = p.clone();
-                                                eq_p.push(eq_i);
-                                                if let Some(bp) = find_param_path(&tree, &eq_p, "eqByps") {
-                                                    self.dsp_bypass_paths.push(bp);
-                                                }
-                                            }
-                                            if let Some(cp_i) =
-                                                find_child_idx(ch_node, |c| c.tag == "Compressor")
-                                            {
-                                                let mut cp_p = p.clone();
-                                                cp_p.push(cp_i);
-                                                if let Some(bp) = find_param_path(&tree, &cp_p, "byps") {
-                                                    self.dsp_bypass_paths.push(bp);
-                                                }
-                                            }
+                                        self.mic_mute_paths.push(mp);
+                                    }
+                                    if let Some(eq_i) = find_child_idx(ch_node, |c| c.tag == "EQ") {
+                                        let mut eq_p = p.clone();
+                                        eq_p.push(eq_i);
+                                        if let Some(bp) = find_param_path(&tree, &eq_p, "eqByps") {
+                                            self.dsp_bypass_paths.push(bp);
+                                        }
+                                    }
+                                    if let Some(cp_i) =
+                                        find_child_idx(ch_node, |c| c.tag == "Compressor")
+                                    {
+                                        let mut cp_p = p.clone();
+                                        cp_p.push(cp_i);
+                                        if let Some(bp) = find_param_path(&tree, &cp_p, "byps") {
+                                            self.dsp_bypass_paths.push(bp);
                                         }
                                     }
                                 }
@@ -895,6 +1056,62 @@ struct AppState {
 #[tauri::command]
 async fn get_backend_info(state: State<'_, AppState>) -> Result<BackendInfo, String> {
     Ok(state.backend_info.lock().await.clone())
+}
+
+#[tauri::command]
+async fn list_devices(state: State<'_, AppState>) -> Result<Vec<DeviceListEntry>, String> {
+    Ok(state.store.lock().await.device_list_entries())
+}
+
+#[tauri::command]
+async fn select_device(
+    device_id: String,
+    _app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("Empty device_id".into());
+    }
+    {
+        let mut st = state.store.lock().await;
+        if st.config.backend_mode != BackendMode::DirectUsb {
+            return Err("Device switching is only available in Direct USB mode".into());
+        }
+        if st.active_device_id == device_id && st.connected && st.pending_switch_id.is_none() {
+            return Ok(());
+        }
+        // Flush outgoing device's in-memory settings into its own slot before switching,
+        // without prematurely swapping `st.config.direct_usb` while the old tree is still active.
+        st.save_current_config();
+        st.pending_switch_id = Some(device_id.clone());
+        st.config.selected_device_id = Some(device_id.clone());
+    }
+    state
+        .cmd_tx
+        .send(OutboundPropertyChange {
+            path: Vec::new(),
+            prop: "__hw_select_device".into(),
+            value: JuceVar::String(device_id),
+        })
+        .map_err(|e| format!("Failed to queue device switch: {e}"))
+}
+
+#[tauri::command]
+async fn set_device_nickname(
+    device_id: String,
+    nickname: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DeviceListEntry>, String> {
+    let entries = {
+        let mut st = state.store.lock().await;
+        let entry = st.config.devices.entry(device_id).or_default();
+        entry.nickname = nickname.trim().chars().take(32).collect();
+        st.save_current_config();
+        st.device_list_entries()
+    };
+    let _ = app.emit("device-list", &entries);
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -989,7 +1206,10 @@ async fn get_full_state(state: State<'_, AppState>) -> Result<Option<StateSnapsh
 #[tauri::command]
 async fn save_hardware_boot_state(state: State<'_, AppState>) -> Result<(), String> {
     {
-        let st = state.store.lock().await;
+        let mut st = state.store.lock().await;
+        if st.pending_switch_id.is_some() {
+            return Err("Device switch in progress".into());
+        }
         st.save_current_config();
     }
     state
@@ -1004,6 +1224,12 @@ async fn save_hardware_boot_state(state: State<'_, AppState>) -> Result<(), Stri
 
 #[tauri::command]
 async fn load_hardware_boot_state(state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let st = state.store.lock().await;
+        if st.pending_switch_id.is_some() {
+            return Err("Device switch in progress".into());
+        }
+    }
     state
         .cmd_tx
         .send(OutboundPropertyChange {
@@ -1041,6 +1267,9 @@ async fn set_property_inner(
 ) -> Result<(), String> {
     let juce_val = {
         let mut store = state.store.lock().await;
+        if store.pending_switch_id.is_some() {
+            return Ok(());
+        }
         let coerced = store.coerce_property_value(&path, &prop, &value)?;
         if let Some(root) = store.root.as_mut() {
             if let Some(node) = root.get_path_mut(&path) {
@@ -1073,6 +1302,9 @@ async fn set_volume(db: f64, state: State<'_, AppState>) -> Result<(), String> {
     let clamped = db.clamp(-128.0, 0.0);
     let path = {
         let mut store = state.store.lock().await;
+        if store.pending_switch_id.is_some() {
+            return Ok(());
+        }
         store.current_db = clamped;
         let path = store.hp1_vol_path.clone();
         if let Some(root) = store.root.as_mut() {
@@ -1151,6 +1383,9 @@ async fn set_custom_fn_mode(
 ) -> Result<(), String> {
     let fn_key_mode = {
         let mut st = state.store.lock().await;
+        if st.pending_switch_id.is_some() {
+            return Err("Device switch in progress".into());
+        }
         if st.custom_fn_mode != mode {
             // Never let a stale Reference Level "previous volume" survive a mode change
             st.prev_main_vol_before_ref = None;
@@ -1175,10 +1410,11 @@ static CURRENT_WINDOW_IS_FULL: AtomicBool = AtomicBool::new(true);
 static WINDOW_LAYOUT_READY: AtomicBool = AtomicBool::new(false);
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static USB_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIRECT_USB_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn wait_for_usb_worker_shutdown() {
     APP_EXITING.store(true, Ordering::SeqCst);
-    for _ in 0..45 {
+    for _ in 0..120 {
         if !USB_WORKER_ACTIVE.load(Ordering::SeqCst) {
             break;
         }
@@ -2148,7 +2384,9 @@ async fn tray_menu_action(
         "toggle_mute" => {
             let change = {
                 let mut st = state.store.lock().await;
-                if let Some(path) = st.main_mute_path.clone() {
+                if st.pending_switch_id.is_some() {
+                    None
+                } else if let Some(path) = st.main_mute_path.clone() {
                     let cur = st.get_int_val(&Some(path.clone()));
                     let next = if cur != 0 { 0 } else { 1 };
                     let val = JuceVar::Int(next);
@@ -2599,7 +2837,11 @@ fn spawn_mdns_browser(addr_tx: watch::Sender<Option<SocketAddr>>) {
         let mac_tx = addr_tx.clone();
         std::thread::spawn(move || {
             let mut last_port: Option<u16> = None;
-            loop {
+            while !APP_EXITING.load(Ordering::Relaxed) {
+                if DIRECT_USB_ACTIVE.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
                 let mut found: Option<u16> = None;
                 if let Ok(out) = std::process::Command::new("lsof")
                     .args(["-nP", "-a", "-c", "AudientDevice", "-iTCP", "-sTCP:LISTEN"])
@@ -2684,6 +2926,7 @@ async fn emit_disconnected(app: &AppHandle, store: &Arc<Mutex<AdmStore>>) {
 async fn handle_adm_frame(
     app: &AppHandle,
     store: &Arc<Mutex<AdmStore>>,
+    backend_info: &Arc<Mutex<BackendInfo>>,
     cmd_tx: &mpsc::UnboundedSender<OutboundPropertyChange>,
     frame: &[u8],
 ) {
@@ -2693,12 +2936,30 @@ async fn handle_adm_frame(
     match frame[16] {
         0x68 => {
             if let Some(tree) = parse_full_sync_frame(frame) {
+                let adm_dev_name = tree
+                    .find_device_path()
+                    .and_then(|dp| tree.get_path(&dp))
+                    .and_then(|n| n.props.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let (snapshot, current_db, restore_cmds) = {
                     let mut st = store.lock().await;
                     st.load_tree(tree);
                     let restore_cmds = st.build_startup_restore_cmds();
                     (st.snapshot(), st.current_db, restore_cmds)
                 };
+                if let Some(name) = adm_dev_name {
+                    let info = {
+                        let mut bi = backend_info.lock().await;
+                        bi.active_engine = "adm".into();
+                        bi.device_id.clear();
+                        bi.serial.clear();
+                        bi.device_name = name;
+                        bi.clone()
+                    };
+                    let _ = app.emit("backend-info", &info);
+                }
                 for cmd in restore_cmds {
                     let _ = cmd_tx.send(cmd);
                 }
@@ -2835,39 +3096,134 @@ async fn run_direct_usb_session(
     store: &Arc<Mutex<AdmStore>>,
     backend_info: &Arc<Mutex<BackendInfo>>,
 ) {
+    struct DirectSessionGuard;
+    impl Drop for DirectSessionGuard {
+        fn drop(&mut self) {
+            DIRECT_USB_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+    DIRECT_USB_ACTIVE.store(true, Ordering::Relaxed);
+    let _session_guard = DirectSessionGuard;
+
+    #[derive(Clone, Default)]
+    struct WorkerProfiles {
+        devices: BTreeMap<String, DeviceProfileConfig>,
+        legacy_direct: DirectUsbSettings,
+        legacy_custom_fn: CustomFnMode,
+    }
+
+    impl WorkerProfiles {
+        fn from_store(st: &AdmStore) -> Self {
+            let mut devices = st.config.devices.clone();
+            if !st.active_device_id.is_empty() {
+                let entry = devices.entry(st.active_device_id.clone()).or_default();
+                entry.direct_usb = st.config.direct_usb.clone();
+                entry.custom_fn_mode = st.custom_fn_mode;
+            }
+            Self {
+                devices,
+                legacy_direct: st.config.direct_usb.clone(),
+                legacy_custom_fn: st.custom_fn_mode,
+            }
+        }
+
+        fn profile_for(&self, device_id: &str) -> (DirectUsbSettings, Option<[u8; 4]>) {
+            if let Some(p) = self.devices.get(device_id) {
+                (p.direct_usb.clone(), custom_fn_binding(p.custom_fn_mode))
+            } else if self.devices.is_empty() && self.legacy_direct.initialized {
+                (
+                    self.legacy_direct.clone(),
+                    custom_fn_binding(self.legacy_custom_fn),
+                )
+            } else {
+                (DirectUsbSettings::default(), None)
+            }
+        }
+    }
+
     enum UsbEvent {
+        DeviceList(Vec<UsbDeviceInfo>),
         Connected {
             tree: ValueTreeNode,
-            device_name: String,
-            serial: String,
+            info: UsbDeviceInfo,
+        },
+        SwitchCleared {
+            device_id: String,
         },
         ParamUpdated {
+            device_id: String,
             path: Vec<usize>,
             value: JuceVar,
         },
-        Meters(MeterFrame),
-        Disconnected,
+        Meters {
+            device_id: String,
+            frame: MeterFrame,
+        },
+        Disconnected {
+            device_id: Option<String>,
+        },
     }
 
     enum UsbCmd {
-        SetParam(Vec<usize>, JuceVar, ValueTreeNode),
-        SetFnKeyMode(i32, Option<[u8; 4]>),
-        SaveBootState,
-        LoadBootState,
+        SetParam {
+            device_id: String,
+            path: Vec<usize>,
+            value: JuceVar,
+            tree: ValueTreeNode,
+        },
+        SetFnKeyMode {
+            device_id: String,
+            mode: i32,
+            custom: Option<[u8; 4]>,
+        },
+        SaveBootState {
+            device_id: String,
+        },
+        LoadBootState {
+            device_id: String,
+        },
+        SelectDevice(String),
+    }
+
+    fn interruptible_sleep(
+        total_ms: u64,
+        stop_worker: &AtomicBool,
+        cmd_rx: &std::sync::mpsc::Receiver<UsbCmd>,
+        desired_device_id: &mut Option<String>,
+        intentional_switch: &mut bool,
+    ) {
+        let mut remaining = total_ms;
+        while remaining > 0 {
+            if stop_worker.load(Ordering::Relaxed) || APP_EXITING.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut got_switch = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if let UsbCmd::SelectDevice(id) = cmd {
+                    *desired_device_id = Some(id);
+                    *intentional_switch = true;
+                    got_switch = true;
+                }
+            }
+            if got_switch {
+                break;
+            }
+            let slice = remaining.min(50);
+            std::thread::sleep(Duration::from_millis(slice));
+            remaining = remaining.saturating_sub(slice);
+        }
     }
 
     let (usb_cmd_tx, usb_cmd_rx) = std::sync::mpsc::channel::<UsbCmd>();
     let (usb_ev_tx, mut usb_ev_rx) = mpsc::unbounded_channel::<UsbEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = stop_flag.clone();
-    let (init_direct, init_custom_fn) = {
+    let (init_profiles, init_selected_id) = {
         let st = store.lock().await;
-        (st.config.direct_usb.clone(), custom_fn_binding(st.custom_fn_mode))
+        (WorkerProfiles::from_store(&st), st.config.selected_device_id.clone())
     };
-    let live_settings = Arc::new(std::sync::Mutex::new(init_direct));
-    let worker_live_settings = live_settings.clone();
-    let live_custom_fn = Arc::new(std::sync::Mutex::new(init_custom_fn));
-    let worker_live_custom_fn = live_custom_fn.clone();
+    let live_profiles = Arc::new(std::sync::Mutex::new(init_profiles));
+    let worker_profiles = live_profiles.clone();
 
     let worker = std::thread::spawn(move || {
         struct ActiveGuard;
@@ -2879,122 +3235,301 @@ async fn run_direct_usb_session(
         USB_WORKER_ACTIVE.store(true, Ordering::SeqCst);
         let _active_guard = ActiveGuard;
 
-        let api = match TusbApi::load() {
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut api = match TusbApi::load() {
             Ok(a) => a,
-            Err(_) => {
-                let _ = usb_ev_tx.send(UsbEvent::Disconnected);
+            Err(err) => {
+                eprintln!("[DirectUSB] Failed to load USB driver API: {err}");
+                let _ = usb_ev_tx.send(UsbEvent::Disconnected { device_id: None });
                 return;
             }
         };
 
+        #[cfg(target_os = "windows")]
+        let mut needs_api_reload = false;
+        #[cfg(target_os = "windows")]
+        let mut fail_streak: u32 = 0;
         let mut had_disconnected = false;
+        let mut intentional_switch = false;
+        let mut notified_disconnected = false;
+        let mut last_err_msg = String::new();
+        let mut desired_device_id: Option<String> = init_selected_id;
+        let mut last_devices: Vec<UsbDeviceInfo> = Vec::new();
 
         while !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
-            let Ok(dev) = api.open_first() else {
-                had_disconnected = true;
-                let _ = usb_ev_tx.send(UsbEvent::Disconnected);
-                std::thread::sleep(Duration::from_millis(800));
-                continue;
-            };
-
-            // On USB hot-plug reconnect, release the handle briefly and let the iD MK3 firmware
-            // + Windows Audio endpoints finish initializing before sending vendor control traffic.
-            if had_disconnected {
-                drop(dev);
-                std::thread::sleep(Duration::from_millis(1800));
+            #[cfg(target_os = "windows")]
+            if needs_api_reload {
+                needs_api_reload = false;
+                drop(api);
+                interruptible_sleep(
+                    200,
+                    &stop_worker,
+                    &usb_cmd_rx,
+                    &mut desired_device_id,
+                    &mut intentional_switch,
+                );
                 if stop_worker.load(Ordering::Relaxed) || APP_EXITING.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(ready_dev) = api.open_first() else {
-                    continue;
+                api = match TusbApi::load() {
+                    Ok(fresh) => fresh,
+                    Err(load_err) => {
+                        eprintln!("[DirectUSB] Failed to reload USB driver API: {load_err}");
+                        let _ = usb_ev_tx.send(UsbEvent::Disconnected { device_id: None });
+                        return;
+                    }
                 };
-                let snap_settings = worker_live_settings
+            }
+
+            // Explicit block guarantees all `TusbDevice<'_>` borrows of `api` end strictly before
+            // the next iteration (allowing `drop(api)` + fresh `LoadLibraryW` reload on Windows).
+            {
+                // Drain any pending SelectDevice commands before opening
+                while let Ok(cmd) = usb_cmd_rx.try_recv() {
+                    if let UsbCmd::SelectDevice(id) = cmd {
+                        desired_device_id = Some(id);
+                        intentional_switch = true;
+                    }
+                }
+
+                let (open_res, scanned) = api.scan_and_open(desired_device_id.as_deref());
+                if scanned != last_devices {
+                    last_devices = scanned.clone();
+                    let _ = usb_ev_tx.send(UsbEvent::DeviceList(scanned.clone()));
+                }
+
+                let (mut dev, mut info) = match open_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            fail_streak = fail_streak.saturating_add(1);
+                        }
+                        if err != last_err_msg {
+                            eprintln!("[DirectUSB] {err}");
+                            last_err_msg = err;
+                        }
+                        had_disconnected = true;
+                        intentional_switch = false;
+                        if !notified_disconnected {
+                            notified_disconnected = true;
+                            let _ = usb_ev_tx.send(UsbEvent::Disconnected { device_id: None });
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            // If Windows PnP sees a plugged-in MK3 while Thesycon's DLL failed to
+                            // open it, unload & reload audientusbaudioapi_x64.dll to clear stale state.
+                            let pnp_sees_mk3 = !scanned.is_empty()
+                                || api
+                                    .list_devices_passive()
+                                    .map(|v| !v.is_empty())
+                                    .unwrap_or(false);
+                            if (pnp_sees_mk3 && fail_streak % 2 == 0) || (fail_streak % 6 == 0) {
+                                eprintln!(
+                                    "[DirectUSB] Reloading USB driver API (fail_streak={fail_streak}, pnp_present={pnp_sees_mk3})"
+                                );
+                                needs_api_reload = true;
+                            }
+                        }
+                        interruptible_sleep(
+                            800,
+                            &stop_worker,
+                            &usb_cmd_rx,
+                            &mut desired_device_id,
+                            &mut intentional_switch,
+                        );
+                        continue;
+                    }
+                };
+
+                // On true USB hot-plug reconnect (not an intentional software switch between already
+                // plugged-in devices), release the handle briefly so MK3 firmware + Windows audio
+                // endpoints finish booting before vendor control traffic starts.
+                if had_disconnected && !intentional_switch {
+                    drop(dev);
+                    interruptible_sleep(
+                        1800,
+                        &stop_worker,
+                        &usb_cmd_rx,
+                        &mut desired_device_id,
+                        &mut intentional_switch,
+                    );
+                    if stop_worker.load(Ordering::Relaxed) || APP_EXITING.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (reopen_res, reopen_scanned) = api.scan_and_open(desired_device_id.as_deref());
+                    if reopen_scanned != last_devices {
+                        last_devices = reopen_scanned.clone();
+                        let _ = usb_ev_tx.send(UsbEvent::DeviceList(reopen_scanned));
+                    }
+                    match reopen_res {
+                        Ok((ready_dev, ready_info)) => {
+                            dev = ready_dev;
+                            info = ready_info;
+                        }
+                        Err(err) => {
+                            eprintln!("[DirectUSB] Re-open after hot-plug settle failed: {err}");
+                            #[cfg(target_os = "windows")]
+                            {
+                                needs_api_reload = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                had_disconnected = false;
+                intentional_switch = false;
+                notified_disconnected = false;
+                #[cfg(target_os = "windows")]
+                {
+                    fail_streak = 0;
+                }
+                last_err_msg.clear();
+                desired_device_id = Some(info.id.clone());
+                eprintln!("[DirectUSB] Connected: {} (PID {:04X})", info.model, info.pid);
+
+                let (snap_settings, snap_custom_fn) = worker_profiles
                     .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let mut ctx = build_direct_context(
-                    &ready_dev,
+                    .map(|g| g.profile_for(&info.id))
+                    .unwrap_or_else(|_| (DirectUsbSettings::default(), None));
+                let mut ctx = build_direct_context_for_device(
+                    &dev,
+                    &info,
                     &snap_settings,
-                    worker_live_custom_fn.lock().map(|g| *g).unwrap_or(None),
+                    snap_custom_fn,
                 );
-                let _ = poll_watched_front_panel(&ready_dev, &mut ctx, true);
-                if let Ok(mut g) = worker_live_settings.lock() {
-                    g.initialized = true;
+                if info.serial.is_empty() && !ctx.serial.is_empty() {
+                    info.serial = ctx.serial.clone();
+                }
+                if !last_devices.iter().any(|d| d.id == info.id) {
+                    last_devices.push(info.clone());
+                    last_devices.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
+                    let _ = usb_ev_tx.send(UsbEvent::DeviceList(last_devices.clone()));
                 }
                 let _ = usb_ev_tx.send(UsbEvent::Connected {
                     tree: ctx.tree.clone(),
-                    device_name: ctx.device_name.clone(),
-                    serial: ctx.serial.clone(),
+                    info: info.clone(),
                 });
 
                 let mut last_event_poll = std::time::Instant::now() - Duration::from_millis(50);
                 let mut last_panel_poll = std::time::Instant::now() - Duration::from_millis(80);
                 let mut last_meter_poll = std::time::Instant::now() - Duration::from_millis(50);
+                let mut last_dev_scan = std::time::Instant::now();
                 let mut err_streak = 0u32;
 
                 while !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
+                    // Drain all queued outbound writes for THIS device (coalescing duplicates per path)
                     let mut latest_tree: Option<ValueTreeNode> = None;
                     let mut batch: BTreeMap<Vec<usize>, JuceVar> = BTreeMap::new();
                     let mut do_save_boot = false;
                     let mut do_load_boot = false;
                     let mut pending_fn_mode: Option<(i32, Option<[u8; 4]>)> = None;
+                    let mut switch_target: Option<String> = None;
                     while let Ok(cmd) = usb_cmd_rx.try_recv() {
                         match cmd {
-                            UsbCmd::SetParam(path, val, tree_snap) => {
-                                batch.insert(path, val);
-                                latest_tree = Some(tree_snap);
+                            UsbCmd::SetParam {
+                                device_id,
+                                path,
+                                value,
+                                tree,
+                            } => {
+                                if device_id == info.id {
+                                    batch.insert(path, value);
+                                    latest_tree = Some(tree);
+                                }
                             }
-                            UsbCmd::SetFnKeyMode(mode, custom) => pending_fn_mode = Some((mode, custom)),
-                            UsbCmd::SaveBootState => do_save_boot = true,
-                            UsbCmd::LoadBootState => do_load_boot = true,
+                            UsbCmd::SetFnKeyMode {
+                                device_id,
+                                mode,
+                                custom,
+                            } => {
+                                if device_id == info.id {
+                                    pending_fn_mode = Some((mode, custom));
+                                }
+                            }
+                            UsbCmd::SaveBootState { device_id } => {
+                                if device_id == info.id {
+                                    do_save_boot = true;
+                                }
+                            }
+                            UsbCmd::LoadBootState { device_id } => {
+                                if device_id == info.id {
+                                    do_load_boot = true;
+                                }
+                            }
+                            UsbCmd::SelectDevice(id) => switch_target = Some(id),
                         }
                     }
+                    // Flush any queued writes targeting the outgoing device BEFORE switching away
                     if let Some((mode, custom)) = pending_fn_mode {
                         ctx.custom_fn_binding = custom;
-                        let (w, b) = write_fn_key_mode(&ready_dev, mode, custom);
+                        let (w, b) = write_fn_key_mode(&dev, mode, custom);
                         ctx.fn_watch = w;
                         ctx.expected_fn_bytes = b;
                     }
                     if let Some(ref tree_snap) = latest_tree {
-                        write_param_batch_to_hardware(&ready_dev, &mut ctx, tree_snap, &batch);
+                        write_param_batch_to_hardware(&dev, &mut ctx, tree_snap, &batch);
                     }
                     if do_save_boot {
-                        let _ = save_boot_state(&ready_dev);
+                        if let Err(st) = save_boot_state(&dev) {
+                            eprintln!("[DirectUSB] save_boot_state failed (0x{st:08X})");
+                        }
+                    }
+                    if let Some(next_id) = switch_target {
+                        if next_id != info.id {
+                            desired_device_id = Some(next_id);
+                            intentional_switch = true;
+                            break;
+                        } else {
+                            // Already connected to requested device; clear pending switch without
+                            // overwriting AdmStore.root with the stale connect-time ctx.tree.
+                            let _ = usb_ev_tx.send(UsbEvent::SwitchCleared {
+                                device_id: info.id.clone(),
+                            });
+                        }
                     }
                     if do_load_boot {
-                        if load_boot_state(&ready_dev).is_ok() {
-                            std::thread::sleep(Duration::from_millis(80));
-                            let reload_settings = worker_live_settings
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            ctx = build_direct_context(
-                                &ready_dev,
-                                &reload_settings,
-                                worker_live_custom_fn.lock().map(|g| *g).unwrap_or(None),
-                            );
-                            let _ = poll_watched_front_panel(&ready_dev, &mut ctx, true);
-                            let _ = usb_ev_tx.send(UsbEvent::Connected {
-                                tree: ctx.tree.clone(),
-                                device_name: ctx.device_name.clone(),
-                                serial: ctx.serial.clone(),
-                            });
+                        match load_boot_state(&dev) {
+                            Ok(()) => {
+                                std::thread::sleep(Duration::from_millis(80));
+                                let (reload_settings, reload_custom_fn) = worker_profiles
+                                    .lock()
+                                    .map(|g| g.profile_for(&info.id))
+                                    .unwrap_or_else(|_| (DirectUsbSettings::default(), None));
+                                ctx = build_direct_context_for_device(
+                                    &dev,
+                                    &info,
+                                    &reload_settings,
+                                    reload_custom_fn,
+                                );
+                                let _ = usb_ev_tx.send(UsbEvent::Connected {
+                                    tree: ctx.tree.clone(),
+                                    info: info.clone(),
+                                });
+                            }
+                            Err(st) => {
+                                eprintln!("[DirectUSB] load_boot_state failed (0x{st:08X})");
+                            }
                         }
                     }
 
                     let now = std::time::Instant::now();
                     if now.duration_since(last_event_poll) >= Duration::from_millis(16) {
                         last_event_poll = now;
-                        match poll_hardware_events(&ready_dev, &mut ctx) {
+                        match poll_hardware_events(&dev, &mut ctx) {
                             Ok(updates) => {
                                 err_streak = 0;
                                 for (path, value) in updates {
-                                    let _ = usb_ev_tx.send(UsbEvent::ParamUpdated { path, value });
+                                    let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
+                                        device_id: info.id.clone(),
+                                        path,
+                                        value,
+                                    });
                                 }
                             }
                             Err(_) => {
                                 err_streak += 1;
-                                if err_streak >= 6 {
+                                if err_streak >= 8 {
                                     break;
                                 }
                             }
@@ -3003,25 +3538,71 @@ async fn run_direct_usb_session(
 
                     if now.duration_since(last_panel_poll) >= Duration::from_millis(32) {
                         last_panel_poll = now;
-                        if let Ok(updates) = poll_watched_front_panel(&ready_dev, &mut ctx, false) {
+                        if let Ok(updates) = poll_watched_front_panel(&dev, &mut ctx, false) {
                             for (path, value) in updates {
-                                let _ = usb_ev_tx.send(UsbEvent::ParamUpdated { path, value });
+                                let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
+                                    device_id: info.id.clone(),
+                                    path,
+                                    value,
+                                });
                             }
                         }
                     }
 
                     if now.duration_since(last_meter_poll) >= Duration::from_millis(16) {
                         last_meter_poll = now;
-                        match poll_hardware_meters(&ready_dev) {
-                            Ok(mf) => {
+                        match poll_hardware_meters(&dev, ctx.analog_count, ctx.digital_count) {
+                            Ok(frame) => {
                                 err_streak = 0;
-                                let _ = usb_ev_tx.send(UsbEvent::Meters(mf));
+                                let _ = usb_ev_tx.send(UsbEvent::Meters {
+                                    device_id: info.id.clone(),
+                                    frame,
+                                });
                             }
                             Err(_) => {
                                 err_streak += 1;
-                                if err_streak >= 6 {
+                                if err_streak >= 8 {
                                     break;
                                 }
+                            }
+                        }
+                    }
+
+                    // Passively scan for newly plugged/unplugged MK3 interfaces without invalidating `dev`
+                    if now.duration_since(last_dev_scan) >= Duration::from_millis(1800) {
+                        last_dev_scan = now;
+                        if let Some(mut scanned) = api.list_devices_passive() {
+                            // Preserve the active open device's authoritative ID/serial so passive PnP
+                            // normalization never flickers `active` state in the Device Switcher.
+                            let mut matched_open = false;
+                            for d in &mut scanned {
+                                let same_serial =
+                                    !info.serial.is_empty() && d.serial.eq_ignore_ascii_case(&info.serial);
+                                let same_id = d.id.eq_ignore_ascii_case(&info.id);
+                                let same_pnp = !info.instance_id.is_empty()
+                                    && d.instance_id.to_ascii_uppercase().starts_with("USB\\")
+                                    && info
+                                        .instance_id
+                                        .to_ascii_uppercase()
+                                        .contains(&d.instance_id.replace('\\', "#").to_ascii_uppercase());
+                                if same_serial || same_id || same_pnp {
+                                    *d = info.clone();
+                                    matched_open = true;
+                                    break;
+                                }
+                            }
+                            if !matched_open {
+                                let same_pid_count = scanned.iter().filter(|d| d.pid == info.pid).count();
+                                if same_pid_count == 1 {
+                                    if let Some(d) = scanned.iter_mut().find(|d| d.pid == info.pid) {
+                                        *d = info.clone();
+                                    }
+                                }
+                            }
+                            scanned.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
+                            if scanned != last_devices {
+                                last_devices = scanned.clone();
+                                let _ = usb_ev_tx.send(UsbEvent::DeviceList(scanned));
                             }
                         }
                     }
@@ -3029,172 +3610,89 @@ async fn run_direct_usb_session(
                     std::thread::sleep(Duration::from_millis(2));
                 }
 
-                had_disconnected = true;
-                let _ = usb_ev_tx.send(UsbEvent::Disconnected);
-                if !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(800));
-                }
-                continue;
-            }
+                // Release the USB handle immediately before sleeping or re-enumerating
+                drop(dev);
 
-            let snap_settings = worker_live_settings
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let mut ctx = build_direct_context(
-                &dev,
-                &snap_settings,
-                worker_live_custom_fn.lock().map(|g| *g).unwrap_or(None),
-            );
-            let _ = poll_watched_front_panel(&dev, &mut ctx, true);
-            if let Ok(mut g) = worker_live_settings.lock() {
-                g.initialized = true;
-            }
-            let _ = usb_ev_tx.send(UsbEvent::Connected {
-                tree: ctx.tree.clone(),
-                device_name: ctx.device_name.clone(),
-                serial: ctx.serial.clone(),
-            });
-
-            let mut last_event_poll = std::time::Instant::now() - Duration::from_millis(50);
-            let mut last_panel_poll = std::time::Instant::now() - Duration::from_millis(80);
-            let mut last_meter_poll = std::time::Instant::now() - Duration::from_millis(50);
-            let mut err_streak = 0u32;
-
-            while !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
-                // Drain all queued outbound parameter writes (coalescing duplicates per path)
-                let mut latest_tree: Option<ValueTreeNode> = None;
-                let mut batch: BTreeMap<Vec<usize>, JuceVar> = BTreeMap::new();
-                let mut do_save_boot = false;
-                let mut do_load_boot = false;
-                let mut pending_fn_mode: Option<(i32, Option<[u8; 4]>)> = None;
-                while let Ok(cmd) = usb_cmd_rx.try_recv() {
-                    match cmd {
-                        UsbCmd::SetParam(path, val, tree_snap) => {
-                            batch.insert(path, val);
-                            latest_tree = Some(tree_snap);
-                        }
-                        UsbCmd::SetFnKeyMode(mode, custom) => pending_fn_mode = Some((mode, custom)),
-                        UsbCmd::SaveBootState => do_save_boot = true,
-                        UsbCmd::LoadBootState => do_load_boot = true,
+                if !intentional_switch {
+                    eprintln!("[DirectUSB] Disconnected: {} (err_streak={err_streak})", info.model);
+                    had_disconnected = true;
+                    notified_disconnected = true;
+                    #[cfg(target_os = "windows")]
+                    {
+                        // Reload audientusbaudioapi_x64.dll fresh after an unexpected USB unplug so
+                        // Thesycon's in-process device table can never wedge across hot-replugs.
+                        needs_api_reload = true;
                     }
-                }
-                if let Some((mode, custom)) = pending_fn_mode {
-                    ctx.custom_fn_binding = custom;
-                    let (w, b) = write_fn_key_mode(&dev, mode, custom);
-                    ctx.fn_watch = w;
-                    ctx.expected_fn_bytes = b;
-                }
-                if let Some(ref tree_snap) = latest_tree {
-                    write_param_batch_to_hardware(&dev, &mut ctx, tree_snap, &batch);
-                }
-                if do_save_boot {
-                    let _ = save_boot_state(&dev);
-                }
-                if do_load_boot {
-                    if load_boot_state(&dev).is_ok() {
-                        std::thread::sleep(Duration::from_millis(80));
-                        let reload_settings = worker_live_settings
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        ctx = build_direct_context(
-                            &dev,
-                            &reload_settings,
-                            worker_live_custom_fn.lock().map(|g| *g).unwrap_or(None),
+                    let _ = usb_ev_tx.send(UsbEvent::Disconnected {
+                        device_id: Some(info.id.clone()),
+                    });
+                    if !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
+                        interruptible_sleep(
+                            800,
+                            &stop_worker,
+                            &usb_cmd_rx,
+                            &mut desired_device_id,
+                            &mut intentional_switch,
                         );
-                        let _ = poll_watched_front_panel(&dev, &mut ctx, true);
-                        let _ = usb_ev_tx.send(UsbEvent::Connected {
-                            tree: ctx.tree.clone(),
-                            device_name: ctx.device_name.clone(),
-                            serial: ctx.serial.clone(),
-                        });
                     }
                 }
-
-                let now = std::time::Instant::now();
-                if now.duration_since(last_event_poll) >= Duration::from_millis(16) {
-                    last_event_poll = now;
-                    match poll_hardware_events(&dev, &mut ctx) {
-                        Ok(updates) => {
-                            err_streak = 0;
-                            for (path, value) in updates {
-                                let _ = usb_ev_tx.send(UsbEvent::ParamUpdated { path, value });
-                            }
-                        }
-                        Err(_) => {
-                            err_streak += 1;
-                            if err_streak >= 8 {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if now.duration_since(last_panel_poll) >= Duration::from_millis(32) {
-                    last_panel_poll = now;
-                    if let Ok(updates) = poll_watched_front_panel(&dev, &mut ctx, false) {
-                        for (path, value) in updates {
-                            let _ = usb_ev_tx.send(UsbEvent::ParamUpdated { path, value });
-                        }
-                    }
-                }
-
-                if now.duration_since(last_meter_poll) >= Duration::from_millis(16) {
-                    last_meter_poll = now;
-                    match poll_hardware_meters(&dev) {
-                        Ok(mf) => {
-                            err_streak = 0;
-                            let _ = usb_ev_tx.send(UsbEvent::Meters(mf));
-                        }
-                        Err(_) => {
-                            err_streak += 1;
-                            if err_streak >= 8 {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                std::thread::sleep(Duration::from_millis(2));
-            }
-
-            had_disconnected = true;
-            let _ = usb_ev_tx.send(UsbEvent::Disconnected);
-            if !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(800));
             }
         }
     });
+
+    let mut local_active_id = String::new();
+    let mut local_switching = false;
 
     loop {
         tokio::select! {
             ev = usb_ev_rx.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
-                    UsbEvent::Connected { tree, device_name, serial } => {
-                        let (snapshot, current_db, restore_tree, restore_cmds) = {
+                    UsbEvent::DeviceList(devs) => {
+                        let entries = {
                             let mut st = store.lock().await;
+                            st.available_devices = devs;
+                            st.device_list_entries()
+                        };
+                        let _ = app.emit("device-list", &entries);
+                    }
+                    UsbEvent::SwitchCleared { device_id } => {
+                        let (snapshot, entries) = {
+                            let mut st = store.lock().await;
+                            st.pending_switch_id = None;
+                            st.config.selected_device_id = Some(device_id.clone());
+                            (st.snapshot(), st.device_list_entries())
+                        };
+                        local_active_id = device_id;
+                        local_switching = false;
+                        let _ = app.emit("device-list", &entries);
+                        if let Some(snap) = snapshot {
+                            let _ = app.emit("state-snapshot", &snap);
+                        }
+                    }
+                    UsbEvent::Connected { tree, info: dev_info } => {
+                        let (snapshot, current_db, restore_tree, restore_cmds, entries, cur_fn_mode, prof_snap) = {
+                            let mut st = store.lock().await;
+                            st.pending_switch_id = None;
                             st.connected = true;
-                            let prev = st.last_direct_tree.take();
+                            st.switch_active_device_profile(&dev_info.id);
+                            let prev_tree = st.last_direct_trees.remove(&dev_info.id);
                             st.load_tree(tree);
-                            // Hot-plug: the iD2 rebooted into its flash Boot State, so push the
-                            // app's last live session back onto the hardware (never 48V / volumes).
+                            // Hot-plug: MK3 units reboot into flash Boot State, so push the
+                            // app's last live session back onto the same device (never 48V / volumes).
                             let mut restore_cmds: Vec<(Vec<usize>, JuceVar)> = Vec::new();
-                            if let Some((prev_serial, prev_tree)) = prev {
-                                if prev_serial == serial {
-                                    let mut skip = vec![st.hp1_vol_path.clone()];
-                                    if let Some(mv) = st.main_vol_path.clone() {
-                                        skip.push(mv);
-                                    }
-                                    if let Some(root) = st.root.as_ref() {
-                                        restore_cmds = direct_usb::collect_hotplug_restore(root, &prev_tree, &skip);
-                                    }
-                                    if let Some(root) = st.root.as_mut() {
-                                        for (p, v) in &restore_cmds {
-                                            if let Some(n) = root.get_path_mut(p) {
-                                                n.props.insert("value".into(), v.clone());
-                                            }
+                            if let Some(prev_tree) = prev_tree {
+                                let mut skip = vec![st.hp1_vol_path.clone()];
+                                if let Some(mv) = st.main_vol_path.clone() {
+                                    skip.push(mv);
+                                }
+                                if let Some(root) = st.root.as_ref() {
+                                    restore_cmds = direct_usb::collect_hotplug_restore(root, &prev_tree, &skip);
+                                }
+                                if let Some(root) = st.root.as_mut() {
+                                    for (p, v) in &restore_cmds {
+                                        if let Some(n) = root.get_path_mut(p) {
+                                            n.props.insert("value".into(), v.clone());
                                         }
                                     }
                                 }
@@ -3204,85 +3702,121 @@ async fn run_direct_usb_session(
                                 st.save_current_config();
                             }
                             let restore_tree = if restore_cmds.is_empty() { None } else { st.root.clone() };
-                            (st.snapshot(), st.current_db, restore_tree, restore_cmds)
+                            let prof_snap = WorkerProfiles::from_store(&st);
+                            (
+                                st.snapshot(),
+                                st.current_db,
+                                restore_tree,
+                                restore_cmds,
+                                st.device_list_entries(),
+                                st.custom_fn_mode,
+                                prof_snap,
+                            )
                         };
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = prof_snap;
+                        }
+                        local_active_id = dev_info.id.clone();
+                        local_switching = false;
                         if let Some(ref t) = restore_tree {
                             for (p, v) in restore_cmds {
-                                let _ = usb_cmd_tx.send(UsbCmd::SetParam(p, v, t.clone()));
+                                let _ = usb_cmd_tx.send(UsbCmd::SetParam {
+                                    device_id: dev_info.id.clone(),
+                                    path: p,
+                                    value: v,
+                                    tree: t.clone(),
+                                });
                             }
                         }
                         let info = {
                             let mut bi = backend_info.lock().await;
                             bi.active_engine = "direct_usb".into();
-                            bi.device_name = device_name;
-                            bi.serial = serial;
+                            bi.device_id = dev_info.id;
+                            bi.device_name = dev_info.model;
+                            bi.serial = dev_info.serial;
                             bi.clone()
                         };
                         let _ = app.emit("adm-status", true);
                         let _ = app.emit("backend-info", &info);
+                        let _ = app.emit("device-list", &entries);
+                        let _ = app.emit("custom-fn-mode", cur_fn_mode);
                         let _ = app.emit("volume-changed", current_db);
                         if let Some(snap) = snapshot {
                             let _ = app.emit("state-snapshot", &snap);
                         }
                     }
-                    UsbEvent::ParamUpdated { path, value } => {
+                    UsbEvent::ParamUpdated { device_id, path, value } => {
                         let json_val = value.to_json();
                         let mut auto_cmds: Vec<(Vec<usize>, JuceVar)> = Vec::new();
                         let mut scene_toggle: Option<usize> = None;
                         let mut dsp_editable_updates: Option<(bool, Vec<Vec<usize>>)> = None;
-                        let (hp1_db, tree_snap_for_auto) = {
+                        let (accepted, hp1_db, tree_snap_for_auto, prof_snap) = {
                             let mut st = store.lock().await;
-                            let is_sr = st.sr_path.as_ref() == Some(&path);
-                            if let Some(root) = st.root.as_mut() {
-                                if let Some(node) = root.get_path_mut(&path) {
-                                    node.props.insert("value".into(), value.clone());
+                            if st.pending_switch_id.is_some() || st.active_device_id != device_id {
+                                (false, None, None, None)
+                            } else {
+                                let is_sr = st.sr_path.as_ref() == Some(&path);
+                                if let Some(root) = st.root.as_mut() {
+                                    if let Some(node) = root.get_path_mut(&path) {
+                                        node.props.insert("value".into(), value.clone());
+                                    }
+                                    if is_sr {
+                                        if let Some(sr) = value.as_i64() {
+                                            let sr_u32 = sr as u32;
+                                            let paths = direct_usb::set_dsp_editable_for_sr(root, sr_u32);
+                                            if !paths.is_empty() {
+                                                dsp_editable_updates = Some((sr_u32 <= 96000, paths));
+                                            }
+                                        }
+                                    }
                                 }
                                 if is_sr {
-                                    if let Some(sr) = value.as_i64() {
-                                        let sr_u32 = sr as u32;
-                                        let paths = direct_usb::set_dsp_editable_for_sr(root, sr_u32);
-                                        if !paths.is_empty() {
-                                            dsp_editable_updates = Some((sr_u32 <= 96000, paths));
+                                    st.record_engine_setting(&path, &value);
+                                }
+
+                                if st.fn_active_path.as_ref() == Some(&path) {
+                                    if let Some(active_raw) = value.as_i64() {
+                                        let active = active_raw != 0;
+                                        if st.last_fn_active != Some(active) {
+                                            st.last_fn_active = Some(active);
+                                            if st.custom_fn_mode != CustomFnMode::None {
+                                                let (cmds, sc) = st.apply_custom_fn_trigger(active);
+                                                auto_cmds.extend(cmds);
+                                                scene_toggle = sc;
+                                            } else {
+                                                let cmds = st.apply_standard_fn_trigger(active);
+                                                auto_cmds.extend(cmds);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            // Remember sample rates chosen externally (DAW / OS sound settings) too
-                            if is_sr {
-                                st.record_engine_setting(&path, &value);
-                            }
 
-                            // Intercept physical Function button (ent=0x04 cs=0x0E -> FnActive)
-                            // for both Standard Function modes and Custom Studio Actions
-                            if st.fn_active_path.as_ref() == Some(&path) {
-                                if let Some(active_raw) = value.as_i64() {
-                                    let active = active_raw != 0;
-                                    if st.last_fn_active != Some(active) {
-                                        st.last_fn_active = Some(active);
-                                        if st.custom_fn_mode != CustomFnMode::None {
-                                            let (cmds, sc) = st.apply_custom_fn_trigger(active);
-                                            auto_cmds.extend(cmds);
-                                            scene_toggle = sc;
-                                        } else {
-                                            let cmds = st.apply_standard_fn_trigger(active);
-                                            auto_cmds.extend(cmds);
-                                        }
-                                    }
-                                }
+                                let hp1 = if path == st.hp1_vol_path {
+                                    value.as_f64().map(|d| {
+                                        let c = d.clamp(-128.0, 0.0);
+                                        st.current_db = c;
+                                        c
+                                    })
+                                } else {
+                                    None
+                                };
+                                let snap = if auto_cmds.is_empty() { None } else { st.root.clone() };
+                                let ps = if is_sr || !auto_cmds.is_empty() {
+                                    Some(WorkerProfiles::from_store(&st))
+                                } else {
+                                    None
+                                };
+                                (true, hp1, snap, ps)
                             }
-
-                            let hp1 = if path == st.hp1_vol_path {
-                                value.as_f64().map(|d| {
-                                    let c = d.clamp(-128.0, 0.0);
-                                    st.current_db = c;
-                                    c
-                                })
-                            } else {
-                                None
-                            };
-                            let snap = if auto_cmds.is_empty() { None } else { st.root.clone() };
-                            (hp1, snap)
                         };
+                        if !accepted {
+                            continue;
+                        }
+                        if let Some(ps) = prof_snap {
+                            if let Ok(mut g) = live_profiles.lock() {
+                                *g = ps;
+                            }
+                        }
                         let _ = app.emit("param-changed", &ParamChangeEvent {
                             path,
                             prop: "value".into(),
@@ -3306,11 +3840,12 @@ async fn run_direct_usb_session(
                         if let Some(ref tree_snap) = tree_snap_for_auto {
                             for (tp, mv) in auto_cmds {
                                 let json_mv = mv.to_json();
-                                let _ = usb_cmd_tx.send(UsbCmd::SetParam(
-                                    tp.clone(),
-                                    mv,
-                                    tree_snap.clone(),
-                                ));
+                                let _ = usb_cmd_tx.send(UsbCmd::SetParam {
+                                    device_id: device_id.clone(),
+                                    path: tp.clone(),
+                                    value: mv,
+                                    tree: tree_snap.clone(),
+                                });
                                 let _ = app.emit(
                                     "param-changed",
                                     &ParamChangeEvent {
@@ -3325,67 +3860,135 @@ async fn run_direct_usb_session(
                             let _ = app.emit("fn-toggle-scene", sc_idx);
                         }
                     }
-                    UsbEvent::Meters(mf) => {
-                        let _ = app.emit("meter-levels", mf.main_stereo());
-                        let _ = app.emit("meter-frame", &mf);
+                    UsbEvent::Meters { device_id, frame } => {
+                        if !local_switching && local_active_id == device_id {
+                            let _ = app.emit("meter-levels", frame.main_stereo());
+                            let _ = app.emit("meter-frame", &frame);
+                        }
                     }
-                    UsbEvent::Disconnected => {
-                        let serial = backend_info.lock().await.serial.clone();
-                        {
+                    UsbEvent::Disconnected { device_id } => {
+                        local_switching = false;
+                        local_active_id.clear();
+                        let fallback_id = backend_info.lock().await.device_id.clone();
+                        let dev_id = device_id.unwrap_or(fallback_id);
+                        let prof_snap = {
                             let mut st = store.lock().await;
-                            if let Some(root) = st.root.clone() {
-                                st.last_direct_tree = Some((serial, root));
+                            st.pending_switch_id = None;
+                            if !dev_id.is_empty() {
+                                if let Some(root) = st.root.clone() {
+                                    st.last_direct_trees.insert(dev_id, root);
+                                }
                             }
-                            // Hand the worker the latest saved settings before it rebuilds on reconnect
-                            if let Ok(mut g) = live_settings.lock() {
-                                *g = st.config.direct_usb.clone();
-                            }
+                            WorkerProfiles::from_store(&st)
+                        };
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = prof_snap;
                         }
                         emit_disconnected(app, store).await;
                     }
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
-                if cmd.prop == "__hw_save_boot" {
-                    let latest = store.lock().await.config.direct_usb.clone();
-                    if let Ok(mut g) = live_settings.lock() {
-                        *g = latest;
-                    }
-                    let _ = usb_cmd_tx.send(UsbCmd::SaveBootState);
-                } else if cmd.prop == "__hw_load_boot" {
-                    let latest = store.lock().await.config.direct_usb.clone();
-                    if let Ok(mut g) = live_settings.lock() {
-                        *g = latest;
-                    }
-                    let _ = usb_cmd_tx.send(UsbCmd::LoadBootState);
-                } else if cmd.prop == "__hw_fn_mode" {
-                    let (mode, custom) = {
-                        let st = store.lock().await;
-                        (st.config.direct_usb.fn_key_mode, custom_fn_binding(st.custom_fn_mode))
-                    };
-                    if let Ok(mut g) = live_custom_fn.lock() {
-                        *g = custom;
-                    }
-                    let _ = usb_cmd_tx.send(UsbCmd::SetFnKeyMode(mode, custom));
-                } else if cmd.prop == "value" {
-                    let (tree_opt, sr_ed_updates, latest_direct) = {
-                        let mut st = store.lock().await;
-                        let is_sr = st.sr_path.as_ref() == Some(&cmd.path);
-                        let ed_upd = if is_sr {
-                            cmd.value.as_i64().and_then(|sr| {
-                                let sr_u32 = sr as u32;
-                                st.root.as_mut().map(|root| {
-                                    let paths = direct_usb::set_dsp_editable_for_sr(root, sr_u32);
-                                    (sr_u32 <= 96000, paths)
-                                })
-                            })
-                        } else {
-                            None
+                if cmd.prop == "__hw_select_device" {
+                    if let Some(target_id) = cmd.value.as_str() {
+                        local_switching = true;
+                        let prof_snap = {
+                            let st = store.lock().await;
+                            WorkerProfiles::from_store(&st)
                         };
-                        (st.root.clone(), ed_upd, st.config.direct_usb.clone())
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = prof_snap;
+                        }
+                        let _ = usb_cmd_tx.send(UsbCmd::SelectDevice(target_id.to_string()));
+                    }
+                } else if cmd.prop == "__hw_save_boot" {
+                    let (dev_id, prof_snap) = {
+                        let st = store.lock().await;
+                        if st.pending_switch_id.is_some() || st.active_device_id.is_empty() {
+                            (None, None)
+                        } else {
+                            (Some(st.active_device_id.clone()), Some(WorkerProfiles::from_store(&st)))
+                        }
                     };
-                    if let Ok(mut g) = live_settings.lock() {
-                        *g = latest_direct;
+                    if let Some(ps) = prof_snap {
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = ps;
+                        }
+                    }
+                    if let Some(device_id) = dev_id {
+                        let _ = usb_cmd_tx.send(UsbCmd::SaveBootState { device_id });
+                    }
+                } else if cmd.prop == "__hw_load_boot" {
+                    let (dev_id, prof_snap) = {
+                        let st = store.lock().await;
+                        if st.pending_switch_id.is_some() || st.active_device_id.is_empty() {
+                            (None, None)
+                        } else {
+                            (Some(st.active_device_id.clone()), Some(WorkerProfiles::from_store(&st)))
+                        }
+                    };
+                    if let Some(ps) = prof_snap {
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = ps;
+                        }
+                    }
+                    if let Some(device_id) = dev_id {
+                        let _ = usb_cmd_tx.send(UsbCmd::LoadBootState { device_id });
+                    }
+                } else if cmd.prop == "__hw_fn_mode" {
+                    let payload = {
+                        let st = store.lock().await;
+                        if st.pending_switch_id.is_some() || st.active_device_id.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                st.active_device_id.clone(),
+                                st.config.direct_usb.fn_key_mode,
+                                custom_fn_binding(st.custom_fn_mode),
+                                WorkerProfiles::from_store(&st),
+                            ))
+                        }
+                    };
+                    if let Some((device_id, mode, custom, ps)) = payload {
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = ps;
+                        }
+                        let _ = usb_cmd_tx.send(UsbCmd::SetFnKeyMode {
+                            device_id,
+                            mode,
+                            custom,
+                        });
+                    }
+                } else if cmd.prop == "value" {
+                    let (dev_id, tree_opt, sr_ed_updates, prof_snap) = {
+                        let mut st = store.lock().await;
+                        if st.pending_switch_id.is_some() || st.active_device_id.is_empty() {
+                            (None, None, None, None)
+                        } else {
+                            let is_sr = st.sr_path.as_ref() == Some(&cmd.path);
+                            let ed_upd = if is_sr {
+                                cmd.value.as_i64().and_then(|sr| {
+                                    let sr_u32 = sr as u32;
+                                    st.root.as_mut().map(|root| {
+                                        let paths = direct_usb::set_dsp_editable_for_sr(root, sr_u32);
+                                        (sr_u32 <= 96000, paths)
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            (
+                                Some(st.active_device_id.clone()),
+                                st.root.clone(),
+                                ed_upd,
+                                Some(WorkerProfiles::from_store(&st)),
+                            )
+                        }
+                    };
+                    if let Some(ps) = prof_snap {
+                        if let Ok(mut g) = live_profiles.lock() {
+                            *g = ps;
+                        }
                     }
                     if let Some((ed, ed_paths)) = sr_ed_updates {
                         for ep in ed_paths {
@@ -3399,8 +4002,13 @@ async fn run_direct_usb_session(
                             );
                         }
                     }
-                    if let Some(tree_snap) = tree_opt {
-                        let _ = usb_cmd_tx.send(UsbCmd::SetParam(cmd.path, cmd.value, tree_snap));
+                    if let (Some(device_id), Some(tree_snap)) = (dev_id, tree_opt) {
+                        let _ = usb_cmd_tx.send(UsbCmd::SetParam {
+                            device_id,
+                            path: cmd.path,
+                            value: cmd.value,
+                            tree: tree_snap,
+                        });
                     }
                 }
             }
@@ -3417,6 +4025,20 @@ async fn run_direct_usb_session(
         let _ = worker.join();
     })
     .await;
+    {
+        let mut st = store.lock().await;
+        st.available_devices.clear();
+        st.last_direct_trees.clear();
+        st.pending_switch_id = None;
+    }
+    let cleared_info = {
+        let mut bi = backend_info.lock().await;
+        bi.device_id.clear();
+        bi.serial.clear();
+        bi.clone()
+    };
+    let _ = app.emit("device-list", &Vec::<DeviceListEntry>::new());
+    let _ = app.emit("backend-info", &cleared_info);
     emit_disconnected(app, store).await;
 }
 
@@ -3429,6 +4051,22 @@ async fn run_adm_session(
     store: &Arc<Mutex<AdmStore>>,
     backend_info: &Arc<Mutex<BackendInfo>>,
 ) {
+    {
+        let mut st = store.lock().await;
+        st.available_devices.clear();
+        st.last_direct_trees.clear();
+        st.pending_switch_id = None;
+    }
+    let adm_info = {
+        let mut bi = backend_info.lock().await;
+        bi.active_engine = "adm".into();
+        bi.device_id.clear();
+        bi.serial.clear();
+        bi.clone()
+    };
+    let _ = app.emit("device-list", &Vec::<DeviceListEntry>::new());
+    let _ = app.emit("backend-info", &adm_info);
+
     ensure_audient_device_manager_running();
 
     let udp_sock = UdpSocket::bind("0.0.0.0:0").await.ok();
@@ -3507,7 +4145,7 @@ async fn run_adm_session(
                         Ok(n) => {
                             tcp_buf.extend_from_slice(&chunk[..n]);
                             for frame in extract_frames(&mut tcp_buf) {
-                                handle_adm_frame(app, store, cmd_tx, &frame).await;
+                                handle_adm_frame(app, store, backend_info, cmd_tx, &frame).await;
                             }
                         }
                     }
@@ -3840,6 +4478,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_adm_status,
             get_backend_info,
+            list_devices,
+            select_device,
+            set_device_nickname,
             get_system_accent,
             get_system_appearance,
             set_backend_mode,
@@ -3891,6 +4532,7 @@ pub fn run() {
                     "adm".into()
                 },
                 direct_available: direct_ok,
+                device_id: adm_store.active_device_id.clone(),
                 device_name: "Audient".into(),
                 serial: String::new(),
                 platform: std::env::consts::OS.to_string(),

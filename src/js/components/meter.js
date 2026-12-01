@@ -309,6 +309,30 @@ export function createStereoMeter(container) {
     peakPill.classList.remove("clip", "clip-latched");
   }
 
+  function reset() {
+    st.targetL = -128.0;
+    st.targetR = -128.0;
+    st.dispL = -128.0;
+    st.dispR = -128.0;
+    st.rmsL = -128.0;
+    st.rmsR = -128.0;
+    st.peakL = -128.0;
+    st.peakR = -128.0;
+    st.holdL = 0;
+    st.holdR = 0;
+    st.readoutPeak = -128.0;
+    st.readoutHold = 0;
+    st.clipped = false;
+    peakPill.textContent = "";
+    peakPill.classList.add("is-inf");
+    peakPill.classList.remove("clip", "clip-latched");
+    peakPill.title = "Click to reset peak";
+    drawBarsCanvas(canvas, ctx, [
+      { dispDb: -128.0, peakDb: -128.0, rmsDb: -128.0 },
+      { dispDb: -128.0, peakDb: -128.0, rmsDb: -128.0 },
+    ]);
+  }
+
   peakPill.addEventListener("mousedown", (e) => e.stopPropagation());
   peakPill.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -323,6 +347,7 @@ export function createStereoMeter(container) {
       if (st.targetL >= -0.2 || st.targetR >= -0.2) st.clipped = true;
     },
     resetPeak,
+    reset,
     _tick(dt, now) {
       [st.dispL, st.peakL, st.holdL, st.rmsL] = updateChannel(st.dispL, st.targetL, st.peakL, st.holdL, st.rmsL, dt, now);
       [st.dispR, st.peakR, st.holdR, st.rmsR] = updateChannel(st.dispR, st.targetR, st.peakR, st.holdR, st.rmsR, dt, now);
@@ -422,6 +447,22 @@ export function createMonoMeter(container, opts = {}) {
     peakPill.classList.remove("clip", "clip-latched");
   }
 
+  function reset() {
+    st.target = -128.0;
+    st.disp = -128.0;
+    st.rms = -128.0;
+    st.peak = -128.0;
+    st.hold = 0;
+    st.readoutPeak = -128.0;
+    st.readoutHold = 0;
+    st.clipped = false;
+    peakPill.textContent = "";
+    peakPill.classList.add("is-inf");
+    peakPill.classList.remove("clip", "clip-latched");
+    peakPill.title = "Click to reset peak";
+    drawBarsCanvas(canvas, ctx, [{ dispDb: -128.0, peakDb: -128.0, rmsDb: -128.0 }]);
+  }
+
   peakPill.addEventListener("mousedown", (e) => e.stopPropagation());
   peakPill.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -435,6 +476,7 @@ export function createMonoMeter(container, opts = {}) {
       if (st.target >= -0.2) st.clipped = true;
     },
     resetPeak,
+    reset,
     _tick(dt, now) {
       [st.disp, st.peak, st.hold, st.rms] = updateChannel(st.disp, st.target, st.peak, st.hold, st.rms, dt, now);
 

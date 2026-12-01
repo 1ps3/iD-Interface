@@ -54,6 +54,7 @@ export function createSettingsView(container, store, callbacks = {}) {
   let bootMsgState = null; // { msg, expiresAt }
   let memBtnState = new Map(); // btnId -> { restLabel, feedbackLabel, ok, expiresAt, pulse }
   let bootMsgTimer = null;
+  let lastDeviceId = null;
   let isMacOS = /Mac|Macintosh|MacIntel/i.test(navigator.platform || navigator.userAgent || "");
   let appVersion = "0.1.0";
   let activeEngine = null;
@@ -207,12 +208,24 @@ export function createSettingsView(container, store, callbacks = {}) {
   }
 
   function rebuild() {
+    if (unsubFnMode) {
+      unsubFnMode();
+      unsubFnMode = null;
+    }
     paramBindings.clear();
     topStrip.innerHTML = "";
     monCol.innerHTML = "";
     devCol.innerHTML = "";
 
     const p = store.paths;
+    const curDevId = p.system && p.monitorControl ? store.getDeviceId() : null;
+    if (curDevId !== lastDeviceId) {
+      lastDeviceId = curDevId;
+      bootMsgState = null;
+      memBtnState.clear();
+      clearTimeout(bootMsgTimer);
+      bootMsgTimer = null;
+    }
     const invoke = window.__TAURI__?.core?.invoke;
     if (!p.system || !p.monitorControl) {
       topStrip.innerHTML = `<div class="phase-placeholder" style="grid-column: 1 / -1;"><span class="phase-tag">SETTINGS</span><h3>Waiting for device…</h3></div>`;
@@ -235,9 +248,7 @@ export function createSettingsView(container, store, callbacks = {}) {
         <div class="settings-card-row">
           <div>
             <div class="set-row-title">Software Updates</div>
-            <div class="set-row-desc" id="updateStatusDesc">${
-              lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`
-            }</div>
+            <div class="set-row-desc" id="updateStatusDesc"></div>
           </div>
           <button type="button" class="mini-pill-btn hw-mem-btn${
             lastUpdateCheck?.status === "available" ? " is-confirmed is-pulsing" : ""
@@ -248,6 +259,9 @@ export function createSettingsView(container, store, callbacks = {}) {
       `;
       const selOfflineEngine = devCol.querySelector("#setOfflineEngine");
       const updateStatusDesc = devCol.querySelector("#updateStatusDesc");
+      if (updateStatusDesc) {
+        updateStatusDesc.textContent = lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`;
+      }
       const btnCheckUpdates = devCol.querySelector("#btnCheckUpdates");
       if (invoke) {
         invoke("get_backend_info")
@@ -518,7 +532,7 @@ export function createSettingsView(container, store, callbacks = {}) {
     const selFn = monCol.querySelector("#selFnKey");
     const fnKeyDesc = monCol.querySelector("#fnKeyDesc");
     const CUSTOM_FN_OPTIONS = [
-      { value: "mute_mics", name: "Mute Mics (1 + 2)", desc: "Toggle hardware preamp mute on Mic 1 & Mic 2 (cough button)" },
+      { value: "mute_mics", name: "Mute All Mics", desc: "Toggle hardware preamp mute on all mic channels (cough button)" },
       { value: "mute_mic1", name: "Mute Mic 1", desc: "Toggle hardware preamp mute on Mic 1" },
       { value: "mute_mic2", name: "Mute Mic 2", desc: "Toggle hardware preamp mute on Mic 2" },
       { value: "mute_headphones", name: "Mute Headphones", desc: "Toggle Headphones (HP 1) mute to prevent room bleed" },
@@ -526,7 +540,7 @@ export function createSettingsView(container, store, callbacks = {}) {
       { value: "mid_side", name: "Mid / Side Check", desc: "Toggle Monitor Mid/Side difference check for stereo width & phase" },
       { value: "ref_level", name: "Reference Level Recall", desc: "Jump Main Monitor to calibrated Ref Level and toggle back to previous volume" },
       { value: "global_mute", name: "Global Mute (All Outputs)", desc: "Mute or unmute all physical outputs (Speakers, Alt & Headphones) together" },
-      { value: "bypass_dsp", name: "Bypass Input DSP (A/B)", desc: "Bypass Mic 1 & 2 EQ + Compressor together for instant wet/dry comparison" },
+      { value: "bypass_dsp", name: "Bypass Input DSP (A/B)", desc: "Bypass all analog mic EQ + Compressor together for instant wet/dry comparison" },
       { value: "toggle_scene1", name: "Toggle Scene 1", desc: "Switch between Saved Scene 1 and your Live Working Scene from the hardware button" },
       { value: "toggle_scene2", name: "Toggle Scene 2", desc: "Switch between Saved Scene 2 and your Live Working Scene from the hardware button" },
       { value: "toggle_scene3", name: "Toggle Scene 3", desc: "Switch between Saved Scene 3 and your Live Working Scene from the hardware button" },
@@ -670,9 +684,7 @@ export function createSettingsView(container, store, callbacks = {}) {
       <div class="settings-card-row">
         <div>
           <div class="set-row-title">Software Updates</div>
-          <div class="set-row-desc single-line-desc" id="updateStatusDesc">${
-            lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`
-          }</div>
+          <div class="set-row-desc single-line-desc" id="updateStatusDesc"></div>
         </div>
         <div class="rt-toggles">
           <button type="button" class="mini-pill-btn hw-mem-btn${
@@ -823,8 +835,8 @@ export function createSettingsView(container, store, callbacks = {}) {
       if (rowOnboardMemory) {
         rowOnboardMemory.style.display = activeEngine === "direct_usb" ? "" : "none";
       }
-      if (updateStatusDesc && !lastUpdateCheck) {
-        updateStatusDesc.textContent = `iD Interface v${appVersion} · Checks GitHub Releases`;
+      if (updateStatusDesc) {
+        updateStatusDesc.textContent = lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`;
       }
       syncFn();
       syncCloseAction();

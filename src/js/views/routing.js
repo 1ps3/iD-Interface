@@ -114,12 +114,13 @@ export function createRoutingView(container, store) {
 
   function renderOutputsAndLoopback() {
     const outRouter = store.paths.outputRouter;
-    if (!outRouter) {
+    const lbRouter = store.paths.loopbackRouter;
+    if (!outRouter && !lbRouter) {
       bodyEl.innerHTML = `<div class="phase-placeholder"><span class="phase-tag">ROUTING</span><h3>Connecting to device…</h3></div>`;
       return;
     }
 
-    const outRouterNode = store.getNode(outRouter);
+    const outRouterNode = outRouter ? store.getNode(outRouter) : null;
     const pairEntries = [];
     if (outRouterNode?.children) {
       outRouterNode.children.forEach((child, idx) => {
@@ -165,6 +166,7 @@ export function createRoutingView(container, store) {
     }
 
     bodyEl.innerHTML = `
+      ${(outRouterNode || hpEntries.length > 0) ? `
       <div class="routing-card">
         <div class="routing-matrix-head">
           <span class="rm-col-out">OUTPUTS</span>
@@ -182,7 +184,7 @@ export function createRoutingView(container, store) {
           <input type="range" class="mini-slider" id="altTrimSlider" min="-128" max="0" step="0.5" />
           <span class="comp-val" id="altTrimVal">0.0 dB</span>
         </div>` : ""}
-      </div>
+      </div>` : ""}
 
       <div class="routing-card outputs-trim-card">
         <div class="dock-header">
@@ -197,6 +199,7 @@ export function createRoutingView(container, store) {
     const rowsEl = bodyEl.querySelector("#matrixRows");
 
     function addMatrixRow({ label, linkPath, isStereo, paths, pairPaths = null, sources, isHp = false }) {
+      if (!rowsEl) return;
       const row = document.createElement("div");
       row.className = "routing-row";
 
@@ -303,6 +306,7 @@ export function createRoutingView(container, store) {
     const outNode = store.getNode(outputsPath);
     if (outNode?.children) {
       outNode.children.forEach((c, idx) => {
+        if (c.tag !== "Channel") return;
         const chPath = [...outputsPath, idx];
         const vPath = store.findParamPath(chPath, "Vol");
         const mPath = store.findParamPath(chPath, "Mute");
@@ -310,7 +314,7 @@ export function createRoutingView(container, store) {
         item.className = "phys-out-item";
         item.innerHTML = `
           <div class="phys-out-top">
-            <span class="micro-label">${c.props?.name || `OUT ${idx + 1}`}</span>
+            <span class="micro-label phys-out-label"></span>
             <button class="ms-btn mute-btn" id="pMute">MUTE</button>
           </div>
           <div class="phys-out-sl">
@@ -318,6 +322,7 @@ export function createRoutingView(container, store) {
             <span class="comp-val" id="pVal">0 dB</span>
           </div>
         `;
+        item.querySelector(".phys-out-label").textContent = c.props?.name || `OUT ${idx + 1}`;
         physGrid.appendChild(item);
 
         const btnM = item.querySelector("#pMute");
@@ -355,16 +360,21 @@ export function createRoutingView(container, store) {
     const lbA = topo.analogCount + topo.digitalCount + 1;
     const lbB = lbA + 1;
 
+    const vmOpts = store.getVm(srcPath)?.options;
+    const lbOptions = vmOpts?.length ? vmOpts : LB_SOURCES;
+    const hasVirtOut = Boolean(virtPath);
+
     cardEl.innerHTML = `
       <div class="lb-head-bar">
         <div class="lb-head-text">
           <span class="dock-title">LOOPBACK — INPUTS ${lbA} + ${lbB}</span>
           <span class="lb-sub-inline">Route internal computer playback alongside live inputs in OBS, Zoom, or your DAW</span>
         </div>
+        ${hasVirtOut ? `
         <div class="lb-virt-inline">
           <span class="micro-label">VIRTUAL THRU PAIR</span>
           <select class="dock-select lb-select" id="lbVirtSelect"></select>
-        </div>
+        </div>` : ""}
       </div>
       <div class="lb-sources-grid" id="lbSources"></div>
     `;
@@ -372,30 +382,44 @@ export function createRoutingView(container, store) {
     const srcGrid = cardEl.querySelector("#lbSources");
     const virtSel = cardEl.querySelector("#lbVirtSelect");
 
-    LB_VIRT_OUTS.forEach((o) => {
-      const opt = document.createElement("option");
-      opt.value = String(o.value);
-      opt.textContent = o.name;
-      virtSel.appendChild(opt);
-    });
+    if (virtSel) {
+      const virtVmOpts = store.getVm(virtPath)?.options;
+      const virtOpts = virtVmOpts?.length ? virtVmOpts : LB_VIRT_OUTS;
+      virtOpts.forEach((o) => {
+        const opt = document.createElement("option");
+        opt.value = String(o.value);
+        opt.textContent = o.name;
+        virtSel.appendChild(opt);
+      });
+    }
 
-    const btns = LB_SOURCES.map((s) => {
+    const virtSrcVal = lbOptions.find((o) => /virtual|thru/i.test(String(o.name || "")))?.value ?? 3;
+
+    const btns = lbOptions.map((s) => {
       const btn = document.createElement("button");
       btn.className = "lb-src-btn";
       btn.dataset.val = String(s.value);
-      btn.innerHTML = `<span class="rm-dot-indicator"></span><span>${s.name}</span>`;
+      const dot = document.createElement("span");
+      dot.className = "rm-dot-indicator";
+      const lbl = document.createElement("span");
+      lbl.textContent = s.name;
+      btn.append(dot, lbl);
       btn.addEventListener("click", () => store.setParam(srcPath, s.value));
       srcGrid.appendChild(btn);
       return btn;
     });
 
-    virtSel.addEventListener("change", () => store.setParam(virtPath, Number(virtSel.value)));
+    if (virtSel) {
+      virtSel.addEventListener("change", () => store.setParam(virtPath, Number(virtSel.value)));
+    }
 
     const syncLb = () => {
-      const curSrc = store.getVal(srcPath, 0);
+      const curSrc = store.getVal(srcPath, lbOptions[0]?.value ?? 0);
       btns.forEach((b) => b.classList.toggle("active", Number(b.dataset.val) === curSrc));
-      virtSel.value = String(store.getVal(virtPath, 0));
-      virtSel.disabled = curSrc !== 3; // Only active when VIRTUAL THRU is chosen
+      if (virtSel) {
+        virtSel.value = String(store.getVal(virtPath, 0));
+        virtSel.disabled = curSrc !== virtSrcVal; // Only active when VIRTUAL THRU is chosen
+      }
     };
 
     bind(srcPath, syncLb);

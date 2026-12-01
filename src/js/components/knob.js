@@ -369,6 +369,7 @@ export function createKnob(container, opts = {}) {
       scrollSettleTimer = setTimeout(() => {
         scrollSettleTimer = null;
         isScrolling = false;
+        if (!svg.isConnected) return;
         if (!isDragging) {
           let settleVal = currentVal;
           if (!steps && !logScale && !roundOnSettle && lastScrollFine && fineWheelStep > 0) {
@@ -426,6 +427,7 @@ export function createKnob(container, opts = {}) {
       scrollSettleTimer = null;
       isScrolling = false;
       isDragging = false;
+      dragMoved = false;
       knobHit.classList.remove("dragging");
     },
     el: svg,

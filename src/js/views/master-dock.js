@@ -348,7 +348,16 @@ export function createMasterDock(container, store) {
     const srcLabel = store.getOptionLabel(p.mainSrc, "MAIN").toUpperCase();
     const outLabel = spk === 1 ? "ALT OUT" : "MAIN OUT";
     const rtOn = p.roomByps ? !store.getVal(p.roomByps, 1) : false;
-    signalStrip.innerHTML = `<span>${srcLabel} → ${outLabel}</span>${rtOn ? `<span class="signal-rt-tag">ROOMTUNE</span>` : ""}`;
+    const pathSpan = document.createElement("span");
+    pathSpan.textContent = `${srcLabel} → ${outLabel}`;
+    if (rtOn) {
+      const rtTag = document.createElement("span");
+      rtTag.className = "signal-rt-tag";
+      rtTag.textContent = "ROOMTUNE";
+      signalStrip.replaceChildren(pathSpan, rtTag);
+    } else {
+      signalStrip.replaceChildren(pathSpan);
+    }
 
     btnHp1Mute.classList.toggle("active", Boolean(store.getVal(p.hp1Mute, 0)));
 
@@ -376,7 +385,15 @@ export function createMasterDock(container, store) {
     ]);
   }
 
-  store.onSnapshot(syncAll);
+  store.onSnapshot(() => {
+    mainKnob.cancelInteraction();
+    hp1Knob.cancelInteraction();
+    dismissHpLoudModal();
+    masterMeter.reset();
+    dockWave.clear();
+    lastMainSrc = null;
+    syncAll();
+  });
   store.onParam((changedPath, prop) => {
     if (prop !== "value") return;
     const k = pathKey(changedPath);

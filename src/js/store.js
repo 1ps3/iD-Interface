@@ -7,6 +7,15 @@ export function pathKey(path) {
   return path.join(".");
 }
 
+export function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 class AdmClientStore {
   constructor() {
     this.connected = false;
@@ -15,15 +24,7 @@ class AdmClientStore {
     this.vmMap = new Map(); // vmId -> { type, valType, options, range }
     this.paths = {}; // named resolved paths for quick access
 
-    this.meters = {
-      analogue: [-128, -128],
-      digital: [-128, -128, -128, -128, -128, -128, -128, -128],
-      host: [-128, -128, -128, -128, -128, -128],
-      reverb: [-128, -128],
-      mixbus: [-128, -128, -128, -128, -128, -128, -128, -128],
-      room: [-128, -128, -128, -128, -128, -128],
-      comp_gr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    this.meters = this._silentMeters();
 
     this._statusSubs = new Set();
     this._snapshotSubs = new Set();
@@ -32,13 +33,29 @@ class AdmClientStore {
     this._fnModeSubs = new Set();
     this._prefsSubs = new Set();
     this._mixBusSubs = new Set();
+    this._deviceSubs = new Set();
+    this.devices = [];
     this.activeMixBus = 0; // 0=Main Mix, 1=Mix A, 2=Mix B, 3=Reverb
     this.customFnMode = "none";
     this.uiPrefs = {};
     this._prefsLoaded = false;
     this._pendingPrefs = {};
     this._prefsSaveTimer = null;
+    this._switchingDevice = false;
+    this._switchTimer = null;
     this._lastSent = new Map(); // pathKey -> { value, ts, lastLocalEditMs, timer, pendingVal, pendingPath }
+  }
+
+  _silentMeters() {
+    return {
+      analogue: [-128, -128],
+      digital: [-128, -128, -128, -128, -128, -128, -128, -128],
+      host: [-128, -128, -128, -128, -128, -128],
+      reverb: [-128, -128],
+      mixbus: [-128, -128, -128, -128, -128, -128, -128, -128],
+      room: [-128, -128, -128, -128, -128, -128],
+      comp_gr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    };
   }
 
   async init() {
@@ -56,6 +73,7 @@ class AdmClientStore {
         this._loadSnapshot(e.payload);
       }),
       listen("param-changed", (e) => {
+        if (this._switchingDevice) return;
         const { path, prop, value } = e.payload;
         if (prop === "value") {
           const slot = this._lastSent.get(pathKey(path));
@@ -69,6 +87,7 @@ class AdmClientStore {
         this._paramSubs.forEach((fn) => fn(path, prop, value, false));
       }),
       listen("meter-frame", (e) => {
+        if (this._switchingDevice) return;
         this.meters = e.payload;
         this._meterSubs.forEach((fn) => fn(this.meters));
       }),
@@ -76,19 +95,34 @@ class AdmClientStore {
         this.customFnMode = e.payload || "none";
         this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
       }),
+      listen("device-list", (e) => {
+        this.devices = Array.isArray(e.payload) ? e.payload : [];
+        this._deviceSubs.forEach((fn) => fn(this.devices));
+      }),
     ]);
 
-    const [status, snap, customFn, uiPrefs] = await Promise.all([
+    const [status, snap, customFn, uiPrefs, devices] = await Promise.all([
       invoke("get_adm_status").catch(() => false),
       invoke("get_full_state").catch(() => null),
       invoke("get_custom_fn_mode").catch(() => "none"),
       invoke("get_ui_prefs").catch(() => ({})),
+      invoke("list_devices").catch(() => []),
     ]);
+    this.devices = Array.isArray(devices) ? devices : [];
+    this._deviceSubs.forEach((fn) => fn(this.devices));
 
     const loadedPrefs = uiPrefs && typeof uiPrefs === "object" && !Array.isArray(uiPrefs) ? { ...uiPrefs } : {};
-    // Merge any prefs saved before the persisted prefs finished loading (never wipe theme/scenes/etc.)
+    // Merge any prefs saved before the persisted prefs finished loading (never wipe theme/scenes/deviceData)
     const pending = this._pendingPrefs;
     this.uiPrefs = { ...loadedPrefs, ...pending };
+    if (
+      loadedPrefs.deviceData &&
+      typeof loadedPrefs.deviceData === "object" &&
+      pending.deviceData &&
+      typeof pending.deviceData === "object"
+    ) {
+      this.uiPrefs.deviceData = { ...loadedPrefs.deviceData, ...pending.deviceData };
+    }
     this._prefsLoaded = true;
     this._pendingPrefs = {};
     if (Object.keys(pending).length) {
@@ -128,11 +162,55 @@ class AdmClientStore {
     return () => this._mixBusSubs.delete(fn);
   }
 
+  onDevices(fn) {
+    this._deviceSubs.add(fn);
+    return () => this._deviceSubs.delete(fn);
+  }
+
+  async selectDevice(deviceId) {
+    if (!deviceId || this._switchingDevice) return;
+    this._switchingDevice = true;
+    clearTimeout(this._switchTimer);
+    this._switchTimer = setTimeout(() => {
+      this._switchingDevice = false;
+      this._switchTimer = null;
+    }, 4000);
+    try {
+      await this.flushPendingParams();
+      this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
+      this._lastSent.clear();
+      this.activeMixBus = 0;
+      this._mixBusSubs.forEach((fn) => fn(0));
+      await invoke("select_device", { deviceId });
+    } catch {
+      this._switchingDevice = false;
+      clearTimeout(this._switchTimer);
+      this._switchTimer = null;
+    }
+  }
+
+  async setDeviceNickname(deviceId, nickname) {
+    if (!deviceId) return;
+    const updated = await invoke("set_device_nickname", { deviceId, nickname }).catch(() => null);
+    if (Array.isArray(updated)) {
+      this.devices = updated;
+      this._deviceSubs.forEach((fn) => fn(this.devices));
+    }
+  }
+
+  getActiveDeviceEntry() {
+    return this.devices.find((d) => d.active) || null;
+  }
+
   setActiveMixBus(busIdx) {
     if (!Number.isInteger(busIdx) || busIdx < 0 || busIdx > 3) return;
     if (this.activeMixBus === busIdx) return;
     this.activeMixBus = busIdx;
     this._mixBusSubs.forEach((fn) => fn(busIdx));
+  }
+
+  isPrefsLoaded() {
+    return this._prefsLoaded;
   }
 
   getUiPref(key, fallback) {
@@ -174,9 +252,10 @@ class AdmClientStore {
   }
 
   async setCustomFnMode(mode) {
+    if (this._switchingDevice) return;
     this.customFnMode = mode;
     this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
-    await invoke("set_custom_fn_mode", { mode });
+    await invoke("set_custom_fn_mode", { mode }).catch(() => {});
   }
 
   onStatus(fn) {
@@ -200,23 +279,33 @@ class AdmClientStore {
   }
 
   _clearState() {
+    this._switchingDevice = false;
+    clearTimeout(this._switchTimer);
+    this._switchTimer = null;
     this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
     this._lastSent.clear();
+    this.meters = this._silentMeters();
     this.root = null;
     this.devicePath = null;
     this.paths = {};
     this.vmMap.clear();
+    this._meterSubs.forEach((fn) => fn(this.meters));
     this._snapshotSubs.forEach((fn) => fn(this));
   }
 
   _loadSnapshot(snap) {
     if (!snap || !snap.root || !snap.devicePath) return;
+    this._switchingDevice = false;
+    clearTimeout(this._switchTimer);
+    this._switchTimer = null;
     this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
     this._lastSent.clear();
+    this.meters = this._silentMeters();
     this.root = snap.root;
     this.devicePath = snap.devicePath;
     this._indexVMs();
     this._resolveKnownPaths();
+    this._meterSubs.forEach((fn) => fn(this.meters));
     this._snapshotSubs.forEach((fn) => fn(this));
   }
 
@@ -401,6 +490,11 @@ class AdmClientStore {
     return dev?.props?.name || "";
   }
 
+  getDeviceId() {
+    const dev = this.getNode(this.devicePath);
+    return dev?.props?.deviceId || dev?.props?.serial || this.getDeviceName() || "default";
+  }
+
   // Dynamically inspects the live Audient ValueTree to support iD1, iD2, iD2+, iD4, iD14, iD24, iD44, etc.
   getDeviceTopology() {
     const fullName = this.getDeviceName();
@@ -477,16 +571,19 @@ class AdmClientStore {
     let hostIdx = 0;
     let digCursor = 0;
     let anaCursor = 0;
+    let chNumCursor = 1;
 
     for (let pIdx = 0; pIdx < totalMixPairs; pIdx++) {
-      const nums = [pIdx * 2 + 1, pIdx * 2 + 2];
       const pairNode = bus0Pairs?.[pIdx];
       const ch0Name = pairNode?.children?.find((c) => c.tag === "Channel")?.props?.name || "";
       const looksReverb = /reverb|fx/i.test(ch0Name) || (pIdx === totalMixPairs - 1 && totalMixPairs > analogPairs + digitalPairs + 1);
 
       if (pIdx < analogPairs) {
         const i0 = inputChannels[anaCursor]?.index ?? anaCursor;
-        const i1 = inputChannels[anaCursor + 1]?.index ?? anaCursor + 1;
+        const hasSecond = anaCursor + 1 < analogCount;
+        const i1 = hasSecond ? (inputChannels[anaCursor + 1]?.index ?? null) : null;
+        const nums = hasSecond ? [chNumCursor, chNumCursor + 1] : [chNumCursor, null];
+        chNumCursor += hasSecond ? 2 : 1;
         pairs.push({
           pairIdx: pIdx,
           nums,
@@ -497,13 +594,16 @@ class AdmClientStore {
           isReverb: false,
           accent: "accent-mic",
           tag: `${shortName} · IN`,
-          tags: [String(anaCursor + 1), String(anaCursor + 2)],
+          tags: [String(anaCursor + 1), hasSecond ? String(anaCursor + 2) : ""],
           inputChs: [i0, i1],
         });
         anaCursor += 2;
       } else if (pIdx < analogPairs + digitalPairs) {
         const i0 = inputChannels[analogCount + digCursor]?.index ?? (analogCount + digCursor);
-        const i1 = inputChannels[analogCount + digCursor + 1]?.index ?? (analogCount + digCursor + 1);
+        const hasSecond = digCursor + 1 < digitalCount;
+        const i1 = hasSecond ? (inputChannels[analogCount + digCursor + 1]?.index ?? null) : null;
+        const nums = hasSecond ? [chNumCursor, chNumCursor + 1] : [chNumCursor, null];
+        chNumCursor += hasSecond ? 2 : 1;
         pairs.push({
           pairIdx: pIdx,
           nums,
@@ -514,11 +614,13 @@ class AdmClientStore {
           isReverb: false,
           accent: "accent-dig",
           tag: `${shortName} · DIG`,
-          tags: [String(digCursor + 1), String(digCursor + 2)],
+          tags: [String(digCursor + 1), hasSecond ? String(digCursor + 2) : ""],
           inputChs: [i0, i1],
         });
         digCursor += 2;
       } else if (looksReverb) {
+        const nums = [chNumCursor, chNumCursor + 1];
+        chNumCursor += 2;
         reverbPairIdx = pIdx;
         pairs.push({
           pairIdx: pIdx,
@@ -534,6 +636,8 @@ class AdmClientStore {
           inputChs: null,
         });
       } else {
+        const nums = [chNumCursor, chNumCursor + 1];
+        chNumCursor += 2;
         pairs.push({
           pairIdx: pIdx,
           nums,
@@ -551,7 +655,7 @@ class AdmClientStore {
       }
     }
 
-    const reverbChannelId = inputChannels.reduce((m, c) => Math.max(m, c.index), -1) + 1;
+    const reverbChannelId = -1;
 
     return {
       fullName,
@@ -567,7 +671,7 @@ class AdmClientStore {
   }
 
   async setParam(path, value, opts = null) {
-    if (!path) return;
+    if (!path || this._switchingDevice) return;
     const k = pathKey(path);
     const prevLocal = this.getVal(path);
     this._applyLocal(path, "value", value);

@@ -3,7 +3,7 @@
 
 import { createKnob } from "../components/knob.js";
 import { createMonoMeter } from "../components/meter.js";
-import { pathKey } from "../store.js";
+import { pathKey, escapeHtml } from "../store.js";
 
 const EQ_TYPES = [
   { value: 8, name: "PEAK" },
@@ -218,6 +218,8 @@ export function createPreampsView(container, store) {
   let grBarEl = null;
   let grValEl = null;
   let refreshPresetDropdowns = null;
+  let activePresetModalDismiss = null;
+  let lastDeviceId = null;
   let paramBindings = new Map();
   let dspBindings = new Map();
 
@@ -269,11 +271,12 @@ export function createPreampsView(container, store) {
   }
 
   function promptPresetName(title, defaultName, onSave) {
+    activePresetModalDismiss?.();
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
     backdrop.innerHTML = `
       <div class="modal-card preset-modal-card" role="dialog" aria-modal="true">
-        <h3>${title}</h3>
+        <h3 id="presetModalTitle"></h3>
         <input type="text" class="preset-name-input" id="presetNameInput" maxlength="32" placeholder="Preset name…" />
         <div class="preset-modal-actions">
           <button type="button" class="action-btn" id="btnPresetCancel">CANCEL</button>
@@ -281,13 +284,16 @@ export function createPreampsView(container, store) {
         </div>
       </div>
     `;
+    backdrop.querySelector("#presetModalTitle").textContent = title;
     const input = backdrop.querySelector("#presetNameInput");
     input.value = defaultName;
 
     const dismiss = () => {
+      if (activePresetModalDismiss === dismiss) activePresetModalDismiss = null;
       window.removeEventListener("keydown", onKey);
       backdrop.remove();
     };
+    activePresetModalDismiss = dismiss;
     const commit = () => {
       const clean = input.value.trim();
       if (!clean) {
@@ -729,7 +735,7 @@ export function createPreampsView(container, store) {
           </select>
         </div>
         <div class="dsp-head-right">
-          ${dspEditable ? "" : `<span class="dsp-lock-pill">DSP UNAVAILABLE AT ${srLabel} · SWITCH TO ≤ 96 kHz</span>`}
+          ${dspEditable ? "" : `<span class="dsp-lock-pill">DSP UNAVAILABLE AT ${escapeHtml(srLabel)} · SWITCH TO ≤ 96 kHz</span>`}
           <div class="seg-group" id="dspOrderSeg">
             <button class="seg-btn" data-val="0">EQ → COMP</button>
             <button class="seg-btn" data-val="1">COMP → EQ</button>
@@ -790,7 +796,7 @@ export function createPreampsView(container, store) {
             <span class="eq-axis-lbl" style="left:90.5%;bottom:4px;">10k</span>
             <div class="eq-nodes-layer" id="pEqNodes"></div>
             <span class="eq-oled-readout" id="pEqReadout"></span>
-            ${dspEditable ? "" : `<div class="dsp-oled-lock">DSP UNAVAILABLE AT ${srLabel} · LOWER SAMPLE RATE</div>`}
+            ${dspEditable ? "" : `<div class="dsp-oled-lock">DSP UNAVAILABLE AT ${escapeHtml(srLabel)} · LOWER SAMPLE RATE</div>`}
           </div>
 
           <div class="preamp-eq-deck">
@@ -873,7 +879,7 @@ export function createPreampsView(container, store) {
               <div id="pCompKnee" class="comp-knee-dot" title="Drag to set Threshold"></div>
             </div>
             <span class="comp-oled-readout" id="pCompReadout"></span>
-            ${dspEditable ? "" : `<div class="dsp-oled-lock">LOCKED AT ${srLabel}</div>`}
+            ${dspEditable ? "" : `<div class="dsp-oled-lock">LOCKED AT ${escapeHtml(srLabel)}</div>`}
           </div>
 
           <div class="preamp-comp-gr">
@@ -1641,8 +1647,15 @@ export function createPreampsView(container, store) {
   }
 
   function rebuild() {
+    activePresetModalDismiss?.();
     cleanup();
     preampGrid.innerHTML = "";
+    const curDevId = store.paths.inputs ? store.getDeviceId() : null;
+    if (curDevId !== lastDeviceId) {
+      eqAbMemory.clear();
+      compAbMemory.clear();
+      lastDeviceId = curDevId;
+    }
     if (!store.paths.inputs) {
       // Disconnected: tear down stale SmartGain/DSP UI so nothing can write to old paths or
       // corrupt A/B compare memory, and forget A/B slots from the previous session/device.

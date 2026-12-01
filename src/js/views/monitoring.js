@@ -2,7 +2,7 @@
 // + Clean Full-Height Main Out & HP1 Output Meters
 
 import { createStereoMeter } from "../components/meter.js";
-import { pathKey } from "../store.js";
+import { pathKey, escapeHtml } from "../store.js";
 
 // Standard ITU / Dolby Atmos speaker positions (normalized room coordinates:
 // x: -1..+1 left-right, y: -1..+1 front-back, z: 0=ear, 1=overhead, role: ear|sub|height)
@@ -471,14 +471,14 @@ export function createMonitoringView(container, store) {
               class="rt-spk-node ${s.role === "height" ? "is-height" : ""} ${s.role === "sub" ? "is-sub" : ""} ${s.idx === selectedSpkIdx ? "selected" : ""}"
               data-spk-idx="${s.idx}"
               style="left:${s.pos.xPct.toFixed(2)}%;top:${s.pos.yPct.toFixed(2)}%;"
-              title="${s.full} — Click to adjust Trim, Delay, Mute & Solo"
+              title="${escapeHtml(s.full)} — Click to adjust Trim, Delay, Mute & Solo"
             >
               <span class="rt-spk-orb">
                 <span class="rt-spk-pulse"></span>
                 ${SPK_WAVE_SVG}
                 <span class="rt-spk-flag" data-flag-idx="${s.idx}"></span>
               </span>
-              <span class="rt-spk-code">${s.code}</span>
+              <span class="rt-spk-code">${escapeHtml(s.code)}</span>
               <span class="rt-spk-meta" data-meta-idx="${s.idx}"></span>
             </button>`
             )
@@ -684,8 +684,8 @@ export function createMonitoringView(container, store) {
 
       spkInspector.innerHTML = `
         <div class="rt-insp-id">
-          <span class="rt-spk-icon">${s.code}</span>
-          <span class="rt-spk-name">${s.full}</span>
+          <span class="rt-spk-icon">${escapeHtml(s.code)}</span>
+          <span class="rt-spk-name">${escapeHtml(s.full)}</span>
           <div class="rt-spk-ms">
             <button class="ms-btn mute-btn" id="rtSelMute">M</button>
             <button class="ms-btn solo-btn" id="rtSelSolo">S</button>
@@ -1072,7 +1072,7 @@ export function createMonitoringView(container, store) {
         rtEqSpkSelect.innerHTML = speakers
           .map(
             (sp) =>
-              `<option value="${sp.idx}" ${sp.idx === selectedSpkIdx ? "selected" : ""}>${sp.code} · ${sp.full}</option>`
+              `<option value="${sp.idx}" ${sp.idx === selectedSpkIdx ? "selected" : ""}>${escapeHtml(sp.code)} · ${escapeHtml(sp.full)}</option>`
           )
           .join("");
       }
@@ -1202,7 +1202,11 @@ export function createMonitoringView(container, store) {
     if (roomViewMode === "eq") renderRoomEq();
   }
 
-  store.onSnapshot(rebuildRoomTune);
+  store.onSnapshot(() => {
+    mainMeter?.reset?.();
+    hp1Meter?.reset?.();
+    rebuildRoomTune();
+  });
   store.onParam((changedPath, prop, value, isLocal) => {
     if (prop !== "value") return;
     const cbs = paramBindings.get(pathKey(changedPath));

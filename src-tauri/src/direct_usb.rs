@@ -16,12 +16,26 @@ impl Default for BackendMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbDeviceInfo {
+    /// Stable local identifier on this machine (`serial` when present, else USB `instance_id`)
+    pub id: String,
+    pub serial: String,
+    pub instance_id: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub model: String,
+    pub engine: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendInfo {
     pub mode: BackendMode,
     pub active_engine: String,
     pub direct_available: bool,
+    pub device_id: String,
     pub device_name: String,
     pub serial: String,
     pub platform: String,
@@ -307,10 +321,14 @@ pub struct HwRegKey {
 /// Complete synthesized tree + bidirectional hardware binding tables
 pub struct DirectContext {
     pub tree: ValueTreeNode,
+    #[allow(dead_code)]
+    pub device_id: String,
+    #[allow(dead_code)]
     pub device_name: String,
     pub serial: String,
     pub sample_rate: u32,
     pub analog_count: u8,
+    pub digital_count: u8,
     pub path_to_hw: HashMap<Vec<usize>, HwBinding>,
     pub hw_to_path: HashMap<HwRegKey, Vec<usize>>,
     /// Last known raw hardware values for fast diff-polling of physical knob & front-panel buttons
@@ -356,8 +374,36 @@ pub struct InputDspPaths {
 // Platform USB Transport Layer
 // ============================================================================
 
+/// Map an Audient MK3 USB Product ID (`VID 0x2708`) and product descriptor string to a canonical
+/// model name (`iD1`, `iD2`, `iD2+`, `iD4+`). Returns `None` for non-MK3 devices.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn classify_mk3_pid(pid: u16, raw_product: &str) -> Option<String> {
+    let cleaned = raw_product
+        .trim()
+        .strip_prefix("Audient ")
+        .or_else(|| raw_product.trim().strip_prefix("AUDIENT "))
+        .unwrap_or(raw_product.trim())
+        .trim();
+    match pid {
+        0x0014 => Some(if cleaned.is_empty() { "iD1".into() } else { cleaned.into() }),
+        0x0015 => Some(if cleaned.is_empty() { "iD2".into() } else { cleaned.into() }),
+        0x0016 => Some(if cleaned.is_empty() { "iD2+".into() } else { cleaned.into() }),
+        0x0018 => Some(if cleaned.is_empty() { "iD4+".into() } else { cleaned.into() }),
+        // Transient PnP bring-up fallback when PID could not be read yet: match exact MK3 model names only.
+        0 => match cleaned.to_ascii_uppercase().as_str() {
+            "ID1" => Some("iD1".into()),
+            "ID2" => Some("iD2".into()),
+            "ID2+" => Some("iD2+".into()),
+            "ID4+" => Some("iD4+".into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod transport {
+    use super::{classify_mk3_pid, UsbDeviceInfo};
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -367,6 +413,89 @@ mod transport {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Device_ID_List_SizeW(pul_len: *mut u32, psz_filter: *const u16, ul_flags: u32) -> u32;
+        fn CM_Get_Device_ID_ListW(psz_filter: *const u16, buffer: *mut u16, buffer_len: u32, ul_flags: u32) -> u32;
+    }
+    const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+
+    fn parse_pid_hex(upper_inst: &str) -> Option<u16> {
+        let pos = upper_inst.find("PID_")?;
+        let bytes = upper_inst.as_bytes().get(pos + 4..)?;
+        let hex: String = bytes
+            .iter()
+            .take(4)
+            .take_while(|b| b.is_ascii_hexdigit())
+            .map(|&b| b as char)
+            .collect();
+        if hex.len() == 4 {
+            u16::from_str_radix(&hex, 16).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Passively scan Windows PnP USB devices via `cfgmgr32` without calling
+    /// `TUSBAUDIO_EnumerateDevices()` (which invalidates currently open Thesycon device handles).
+    fn passive_scan_mk3_devices() -> Option<Vec<UsbDeviceInfo>> {
+        let filter: Vec<u16> = "USB\0".encode_utf16().collect();
+        let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+        let mut len: u32 = 0;
+        let rc = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let rc2 = unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), len, flags) };
+        if rc2 != 0 {
+            return None;
+        }
+        let mut list = Vec::new();
+        for slice in buf.split(|&c| c == 0) {
+            if slice.is_empty() {
+                break;
+            }
+            let inst = String::from_utf16_lossy(slice);
+            let up = inst.to_ascii_uppercase();
+            // Match top-level Audient MK3 USB composite devices (e.g. `USB\VID_2708&PID_0015\<serial>`)
+            // and skip child interfaces (`&MI_00`, `&MI_03`).
+            if !up.contains("VID_2708") || up.contains("&MI_") {
+                continue;
+            }
+            let Some(pid) = parse_pid_hex(&up) else {
+                continue;
+            };
+            let Some(model) = classify_mk3_pid(pid, "") else {
+                continue;
+            };
+            let serial_part = inst.rsplit('\\').next().unwrap_or("").trim();
+            // Windows auto-generated instance IDs contain '&' (no USB serial); real MK3 serials do not
+            let serial = if !serial_part.is_empty() && !serial_part.contains('&') {
+                serial_part.to_string()
+            } else {
+                String::new()
+            };
+            let id = if !serial.is_empty() {
+                serial.clone()
+            } else {
+                inst.clone()
+            };
+            list.push(UsbDeviceInfo {
+                id,
+                serial,
+                instance_id: inst,
+                vid: 0x2708,
+                pid,
+                model,
+                engine: "direct_usb".into(),
+            });
+        }
+        list.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
+        Some(list)
     }
 
     type FnEnumerate = unsafe extern "C" fn() -> u32;
@@ -465,6 +594,15 @@ mod transport {
         }
     }
 
+    struct LibGuard(*mut c_void);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeLibrary(self.0); }
+            }
+        }
+    }
+
     impl TusbApi {
         pub fn load() -> Result<Self, String> {
             let paths = candidate_dll_paths();
@@ -480,6 +618,7 @@ mod transport {
             if module.is_null() {
                 return Err(format!("LoadLibraryW failed for {}", path.display()));
             }
+            let mut guard = LibGuard(module);
             unsafe {
                 let enumerate: FnEnumerate = sym(module, b"TUSBAUDIO_EnumerateDevices\0")
                     .ok_or("Missing TUSBAUDIO_EnumerateDevices")?;
@@ -499,6 +638,7 @@ mod transport {
                 let set_asio_buf = sym(module, b"TUSBAUDIO_SetASIOBufferPreferredSize\0");
                 let get_inst_id = sym(module, b"TUSBAUDIO_GetDeviceInstanceIdString\0");
                 let get_dev_props = sym(module, b"TUSBAUDIO_GetDeviceProperties\0");
+                guard.0 = std::ptr::null_mut();
                 Ok(Self {
                     module,
                     enumerate,
@@ -517,12 +657,18 @@ mod transport {
             }
         }
 
-        pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
+        /// Safe to call ONLY when no `TusbDevice` handle is currently open.
+        #[allow(dead_code)]
+        pub fn list_devices(&self) -> Vec<UsbDeviceInfo> {
+            let mut list = Vec::new();
             unsafe {
-                let _ = (self.enumerate)();
+                let enum_st = (self.enumerate)();
                 let cnt = (self.get_count)();
                 if cnt == 0 {
-                    return Err("No Audient USB device detected".into());
+                    if enum_st != 0 {
+                        return passive_scan_mk3_devices().unwrap_or_default();
+                    }
+                    return list;
                 }
                 for idx in 0..cnt {
                     let mut handle: usize = 0;
@@ -531,16 +677,162 @@ mod transport {
                         continue;
                     }
                     let dev = TusbDevice { api: self, handle };
-                    if dev.is_supported_mk3() {
-                        // Wait until the TUSBAudio clock/streaming interface is actually ready
-                        if dev.get_sample_rate().is_some() {
-                            return Ok(dev);
-                        }
-                        return Err("Audient MK3 device still initializing".into());
+                    if let Some(info) = dev.read_device_info() {
+                        list.push(info);
                     }
                 }
-                Err("No supported Audient MK3 device (iD1, iD2, iD2+, iD4+) detected".into())
             }
+            list.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
+            list
+        }
+
+        /// Safe to call while a `TusbDevice` handle IS open (never calls `TUSBAUDIO_EnumerateDevices`).
+        pub fn list_devices_passive(&self) -> Option<Vec<UsbDeviceInfo>> {
+            passive_scan_mk3_devices()
+        }
+
+        /// Enumerate connected MK3 interfaces and open the preferred (or deterministic fallback)
+        /// unit in a single `TUSBAUDIO_EnumerateDevices` pass, minimizing USB handle churn during
+        /// Windows hot-plug bring-up.
+        pub fn scan_and_open(
+            &self,
+            preferred_id: Option<&str>,
+        ) -> (Result<(TusbDevice<'_>, UsbDeviceInfo), String>, Vec<UsbDeviceInfo>) {
+            unsafe {
+                let enum_st = (self.enumerate)();
+                let cnt = (self.get_count)();
+                if cnt == 0 {
+                    let passive = passive_scan_mk3_devices().unwrap_or_default();
+                    let err = if enum_st != 0 {
+                        format!("No Audient USB device detected (EnumerateDevices=0x{enum_st:08X})")
+                    } else {
+                        "No Audient USB device detected".into()
+                    };
+                    return (Err(err), passive);
+                }
+
+                // Fast single-device path: inspect and keep the handle open in one shot
+                // (avoids close + reopen handle churn right after hot-plug).
+                if cnt == 1 {
+                    let mut handle: usize = 0;
+                    let st = (self.open_by_idx)(0, &mut handle);
+                    if st != 0 || handle == 0 {
+                        let passive = passive_scan_mk3_devices().unwrap_or_default();
+                        return (
+                            Err(format!("TUSBAUDIO_OpenDeviceByIndex(0) failed (0x{st:08X})")),
+                            passive,
+                        );
+                    }
+                    let dev = TusbDevice { api: self, handle };
+                    let Some(info) = dev.read_device_info() else {
+                        return (
+                            Err("No supported Audient MK3 device (iD1, iD2, iD2+, iD4+) detected".into()),
+                            Vec::new(),
+                        );
+                    };
+                    let list = vec![info.clone()];
+                    if dev.is_control_ready() {
+                        return (Ok((dev, info)), list);
+                    }
+                    return (Err(format!("Audient {} still initializing", info.model)), list);
+                }
+
+                // Multi-device path: scan every index so the Device Switcher sees all MK3 units,
+                // then open the preferred (or deterministic fallback) unit.
+                let mut candidates: Vec<(u32, UsbDeviceInfo)> = Vec::new();
+                let mut last_open_err: Option<String> = None;
+
+                for idx in 0..cnt {
+                    let mut handle: usize = 0;
+                    let st = (self.open_by_idx)(idx, &mut handle);
+                    if st != 0 || handle == 0 {
+                        last_open_err = Some(format!(
+                            "TUSBAUDIO_OpenDeviceByIndex({idx}) failed (0x{st:08X})"
+                        ));
+                        continue;
+                    }
+                    let dev = TusbDevice { api: self, handle };
+                    if let Some(info) = dev.read_device_info() {
+                        candidates.push((idx, info));
+                    }
+                }
+
+                candidates.sort_by(|a, b| a.1.model.cmp(&b.1.model).then_with(|| a.1.id.cmp(&b.1.id)));
+                let list: Vec<UsbDeviceInfo> = candidates.iter().map(|(_, i)| i.clone()).collect();
+
+                let matches_pref = |info: &UsbDeviceInfo, want: &str| -> bool {
+                    info.id.eq_ignore_ascii_case(want)
+                        || (!info.serial.is_empty() && info.serial.eq_ignore_ascii_case(want))
+                        || (!info.instance_id.is_empty()
+                            && want.starts_with("USB\\")
+                            && info
+                                .instance_id
+                                .to_ascii_uppercase()
+                                .contains(&want.replace('\\', "#").to_ascii_uppercase()))
+                };
+
+                if let Some(want) = preferred_id {
+                    if let Some(&(idx, ref info)) = candidates.iter().find(|(_, i)| matches_pref(i, want)) {
+                        let mut handle: usize = 0;
+                        let st = (self.open_by_idx)(idx, &mut handle);
+                        if st == 0 && handle != 0 {
+                            let dev = TusbDevice { api: self, handle };
+                            if dev.is_control_ready() {
+                                return (Ok((dev, info.clone())), list);
+                            }
+                            return (
+                                Err(format!("Preferred Audient {} still initializing", info.model)),
+                                list,
+                            );
+                        }
+                        return (
+                            Err(format!(
+                                "Failed to open preferred Audient {} (0x{st:08X})",
+                                info.model
+                            )),
+                            list,
+                        );
+                    }
+                }
+
+                let mut any_initializing = false;
+                for (idx, info) in candidates {
+                    let mut handle: usize = 0;
+                    let st = (self.open_by_idx)(idx, &mut handle);
+                    if st == 0 && handle != 0 {
+                        let dev = TusbDevice { api: self, handle };
+                        if dev.is_control_ready() {
+                            return (Ok((dev, info)), list);
+                        }
+                        any_initializing = true;
+                    } else {
+                        last_open_err = Some(format!(
+                            "TUSBAUDIO_OpenDeviceByIndex({idx}) failed (0x{st:08X})"
+                        ));
+                    }
+                }
+
+                if any_initializing {
+                    return (Err("Audient MK3 device still initializing".into()), list);
+                }
+                if let Some(err) = last_open_err {
+                    return (Err(err), list);
+                }
+                (
+                    Err("No supported Audient MK3 device (iD1, iD2, iD2+, iD4+) detected".into()),
+                    list,
+                )
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn open_device(&self, preferred_id: Option<&str>) -> Result<(TusbDevice<'_>, UsbDeviceInfo), String> {
+            self.scan_and_open(preferred_id).0
+        }
+
+        #[allow(dead_code)]
+        pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
+            self.open_device(None).map(|(dev, _)| dev)
         }
     }
 
@@ -627,6 +919,14 @@ mod transport {
             if st == 0 && sr > 0 { Some(sr) } else { None }
         }
 
+        /// Check whether the hardware control endpoint is awake. Falls back to direct vendor
+        /// reads when Windows hasn't opened an audio stream yet (e.g. immediately after hot-plug).
+        pub fn is_control_ready(&self) -> bool {
+            self.get_sample_rate().is_some()
+                || self.vendor_in(0x01, 0x00, 0x0200, 4).is_ok()
+                || self.vendor_in(0x01, 0x04, 0x0A00, 2).is_ok()
+        }
+
         pub fn set_sample_rate(&self, sr: u32) -> Result<(), u32> {
             let Some(f) = self.api.set_sr else {
                 return Ok(());
@@ -651,6 +951,84 @@ mod transport {
             if st == 0 { Ok(()) } else { Err(st) }
         }
 
+        pub fn read_device_info(&self) -> Option<UsbDeviceInfo> {
+            let mut vid: u16 = 0x2708;
+            let mut pid: u16 = 0;
+            let mut serial = String::new();
+            let mut raw_product = String::new();
+
+            if let Some(f) = self.api.get_dev_props {
+                let mut raw = [0u8; 4096];
+                let st = unsafe { f(self.handle, raw.as_mut_ptr()) };
+                if st == 0 {
+                    vid = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u16;
+                    pid = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as u16;
+                    let read_u16_str = |slice: &[u8]| -> String {
+                        let units: Vec<u16> = slice
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|&u| u != 0)
+                            .collect();
+                        String::from_utf16_lossy(&units).trim().to_string()
+                    };
+                    serial = read_u16_str(&raw[12..268]);
+                    raw_product = read_u16_str(&raw[524..780]);
+                }
+            }
+
+            let mut instance_id = String::new();
+            if let Some(f) = self.api.get_inst_id {
+                let mut wide = [0u16; 256];
+                let st = unsafe { f(self.handle, wide.as_mut_ptr(), wide.len() as u32) };
+                if st == 0 {
+                    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+                    instance_id = String::from_utf16_lossy(&wide[..end]).trim().to_string();
+                }
+            }
+
+            if pid == 0 {
+                let up = instance_id.to_ascii_uppercase();
+                if let Some(parsed) = parse_pid_hex(&up) {
+                    pid = parsed;
+                }
+            }
+
+            if vid != 0 && vid != 0x2708 {
+                return None;
+            }
+
+            let model = classify_mk3_pid(pid, &raw_product)?;
+            // If GetDeviceProperties transiently returned empty serial on hot-plug, read it directly
+            // from hardware so the stable per-device profile ID never drifts across reconnects.
+            if serial.is_empty() {
+                if let Ok(b) = self.vendor_in(0x01, 0x00, 0x0100, 32) {
+                    let clean: Vec<u8> = b.into_iter().take_while(|&c| c != 0 && c != 0xFF).collect();
+                    let s = String::from_utf8_lossy(&clean).trim().to_string();
+                    if !s.is_empty() {
+                        serial = s;
+                    }
+                }
+            }
+            let id = if !serial.is_empty() {
+                serial.clone()
+            } else if !instance_id.is_empty() {
+                instance_id.clone()
+            } else {
+                format!("{vid:04X}:{pid:04X}")
+            };
+
+            Some(UsbDeviceInfo {
+                id,
+                serial,
+                instance_id,
+                vid,
+                pid,
+                model,
+                engine: "direct_usb".into(),
+            })
+        }
+
+        #[allow(dead_code)]
         pub fn is_supported_mk3(&self) -> bool {
             let model = self.detect_model_name();
             if matches!(model.as_str(), "iD1" | "iD2" | "iD2+" | "iD4+") {
@@ -723,6 +1101,7 @@ mod transport {
 
 #[cfg(target_os = "macos")]
 mod transport {
+    use super::UsbDeviceInfo;
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     extern "C" {
@@ -756,6 +1135,69 @@ mod transport {
     impl TusbApi {
         pub fn load() -> Result<Self, String> {
             Ok(Self)
+        }
+
+        fn model_to_pid(model: &str) -> u16 {
+            match model {
+                "iD1" => 0x0014,
+                "iD2" => 0x0015,
+                "iD2+" => 0x0016,
+                "iD4+" => 0x0018,
+                _ => 0,
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn list_devices(&self) -> Vec<UsbDeviceInfo> {
+            let Ok(dev) = self.open_first() else {
+                return Vec::new();
+            };
+            let model = dev.detect_model_name();
+            let pid = Self::model_to_pid(&model);
+            let id = format!("macos-mk3-{model}");
+            vec![UsbDeviceInfo {
+                id,
+                serial: String::new(),
+                instance_id: String::new(),
+                vid: 0x2708,
+                pid,
+                model,
+                engine: "direct_usb".into(),
+            }]
+        }
+
+        /// Avoid opening a second EP0 handle while a device is already open on macOS.
+        pub fn list_devices_passive(&self) -> Option<Vec<UsbDeviceInfo>> {
+            None
+        }
+
+        pub fn scan_and_open(
+            &self,
+            preferred_id: Option<&str>,
+        ) -> (Result<(TusbDevice<'_>, UsbDeviceInfo), String>, Vec<UsbDeviceInfo>) {
+            match self.open_device(preferred_id) {
+                Ok((dev, info)) => {
+                    let list = vec![info.clone()];
+                    (Ok((dev, info)), list)
+                }
+                Err(e) => (Err(e), Vec::new()),
+            }
+        }
+
+        pub fn open_device(&self, _preferred_id: Option<&str>) -> Result<(TusbDevice<'_>, UsbDeviceInfo), String> {
+            let dev = self.open_first()?;
+            let model = dev.detect_model_name();
+            let pid = Self::model_to_pid(&model);
+            let info = UsbDeviceInfo {
+                id: format!("macos-mk3-{model}"),
+                serial: String::new(),
+                instance_id: String::new(),
+                vid: 0x2708,
+                pid,
+                model,
+                engine: "direct_usb".into(),
+            };
+            Ok((dev, info))
         }
 
         pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
@@ -903,6 +1345,7 @@ mod transport {
 
 #[cfg(target_os = "linux")]
 mod transport {
+    use super::{classify_mk3_pid, UsbDeviceInfo};
     use std::ffi::{c_int, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
     use std::os::unix::io::AsRawFd;
@@ -938,84 +1381,106 @@ mod transport {
             Ok(Self)
         }
 
-        pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
-            let entries = std::fs::read_dir("/sys/bus/usb/devices")
-                .map_err(|e| format!("Failed to scan /sys/bus/usb/devices: {e}"))?;
-
+        pub fn list_devices(&self) -> Vec<UsbDeviceInfo> {
+            let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
+                return Vec::new();
+            };
+            let mut list = Vec::new();
             for entry in entries.flatten() {
                 let p = entry.path();
-                let vid = match std::fs::read_to_string(p.join("idVendor")) {
-                    Ok(s) => s.trim().to_ascii_lowercase(),
-                    Err(_) => continue,
-                };
-                if vid != "2708" {
+                let Ok(vid_s) = std::fs::read_to_string(p.join("idVendor")) else { continue };
+                if vid_s.trim().to_ascii_lowercase() != "2708" {
                     continue;
                 }
-                let pid = match std::fs::read_to_string(p.join("idProduct")) {
-                    Ok(s) => s.trim().to_ascii_lowercase(),
-                    Err(_) => continue,
+                let Ok(pid_s) = std::fs::read_to_string(p.join("idProduct")) else { continue };
+                let Ok(pid) = u16::from_str_radix(pid_s.trim(), 16) else { continue };
+                let raw_name = std::fs::read_to_string(p.join("product")).unwrap_or_default();
+                let Some(model) = classify_mk3_pid(pid, &raw_name) else {
+                    continue;
                 };
-                let fallback_name = match pid.as_str() {
-                    "0014" => "iD1",
-                    "0015" => "iD2",
-                    "0016" => "iD2+",
-                    "0018" => "iD4+",
-                    _ => continue,
-                };
-                let busnum: u32 = match std::fs::read_to_string(p.join("busnum"))
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let devnum: u32 = match std::fs::read_to_string(p.join("devnum"))
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let raw_name = std::fs::read_to_string(p.join("product"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let model_name = raw_name
-                    .strip_prefix("Audient ")
-                    .or_else(|| raw_name.strip_prefix("AUDIENT "))
-                    .unwrap_or(&raw_name)
-                    .trim()
-                    .to_string();
-                let model_name = if model_name.is_empty() {
-                    fallback_name.to_string()
-                } else {
-                    model_name
-                };
-
-                let dev_path = format!("/dev/bus/usb/{busnum:03}/{devnum:03}");
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&dev_path)
-                    .map_err(|e| {
-                        format!(
-                            "Found Audient {model_name} at {dev_path}, but failed to open ({e}). Install the Audient udev rule (99-audient-id.rules)."
-                        )
-                    })?;
-
-                let dev = TusbDevice {
-                    _marker: std::marker::PhantomData,
-                    file,
-                    model_name,
-                };
-                // Verify control endpoint is awake before reporting ready
-                if dev.vendor_in(0x01, 0x00, 0x0200, 4).is_err() {
-                    return Err("Audient MK3 device still initializing".into());
-                }
-                return Ok(dev);
+                let serial = std::fs::read_to_string(p.join("serial")).unwrap_or_default().trim().to_string();
+                let instance_id = entry.file_name().to_string_lossy().to_string();
+                let id = if !serial.is_empty() { serial.clone() } else { instance_id.clone() };
+                list.push(UsbDeviceInfo {
+                    id,
+                    serial,
+                    instance_id,
+                    vid: 0x2708,
+                    pid,
+                    model,
+                    engine: "direct_usb".into(),
+                });
             }
+            list.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
+            list
+        }
 
-            Err("No supported Audient MK3 device (iD1, iD2, iD2+, iD4+) detected".into())
+        pub fn list_devices_passive(&self) -> Option<Vec<UsbDeviceInfo>> {
+            Some(self.list_devices())
+        }
+
+        pub fn scan_and_open(
+            &self,
+            preferred_id: Option<&str>,
+        ) -> (Result<(TusbDevice<'_>, UsbDeviceInfo), String>, Vec<UsbDeviceInfo>) {
+            let list = self.list_devices();
+            (self.open_device(preferred_id), list)
+        }
+
+        pub fn open_device(&self, preferred_id: Option<&str>) -> Result<(TusbDevice<'_>, UsbDeviceInfo), String> {
+            let entries = std::fs::read_dir("/sys/bus/usb/devices")
+                .map_err(|e| format!("Failed to scan /sys/bus/usb/devices: {e}"))?;
+            let mut candidates: Vec<(String, UsbDeviceInfo)> = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(vid_s) = std::fs::read_to_string(p.join("idVendor")) else { continue };
+                if vid_s.trim().to_ascii_lowercase() != "2708" { continue; }
+                let Ok(pid_s) = std::fs::read_to_string(p.join("idProduct")) else { continue };
+                let Ok(pid) = u16::from_str_radix(pid_s.trim(), 16) else { continue };
+                let raw_name = std::fs::read_to_string(p.join("product")).unwrap_or_default();
+                let Some(model) = classify_mk3_pid(pid, &raw_name) else { continue };
+                let (Some(busnum), Some(devnum)) = (
+                    std::fs::read_to_string(p.join("busnum")).ok().and_then(|s| s.trim().parse::<u32>().ok()),
+                    std::fs::read_to_string(p.join("devnum")).ok().and_then(|s| s.trim().parse::<u32>().ok()),
+                ) else { continue };
+                let serial = std::fs::read_to_string(p.join("serial")).unwrap_or_default().trim().to_string();
+                let instance_id = entry.file_name().to_string_lossy().to_string();
+                let id = if !serial.is_empty() { serial.clone() } else { instance_id.clone() };
+                let dev_path = format!("/dev/bus/usb/{busnum:03}/{devnum:03}");
+                let info = UsbDeviceInfo { id, serial, instance_id, vid: 0x2708, pid, model, engine: "direct_usb".into() };
+                candidates.push((dev_path, info));
+            }
+            candidates.sort_by(|a, b| {
+                let pa = preferred_id.map(|w| a.1.id == w).unwrap_or(false);
+                let pb = preferred_id.map(|w| b.1.id == w).unwrap_or(false);
+                pb.cmp(&pa)
+                    .then_with(|| a.1.model.cmp(&b.1.model))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+            });
+            let mut last_err = "No supported Audient MK3 device (iD1, iD2, iD2+, iD4+) detected".to_string();
+            for (dev_path, info) in candidates {
+                let file = match OpenOptions::new().read(true).write(true).open(&dev_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        last_err = format!("Found Audient {} at {dev_path}, failed to open ({e})", info.model);
+                        continue;
+                    }
+                };
+                let dev = TusbDevice { _marker: std::marker::PhantomData, file, model_name: info.model.clone() };
+                if dev.vendor_in(0x01, 0x00, 0x0200, 4).is_err()
+                    && dev.vendor_in(0x01, 0x04, 0x0A00, 2).is_err()
+                {
+                    last_err = format!("Audient {} still initializing", info.model);
+                    continue;
+                }
+                return Ok((dev, info));
+            }
+            Err(last_err)
+        }
+
+        #[allow(dead_code)]
+        pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
+            self.open_device(None).map(|(dev, _)| dev)
         }
     }
 
@@ -1102,6 +1567,7 @@ mod transport {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 mod transport {
+    use super::UsbDeviceInfo;
     pub struct TusbApi;
     pub struct TusbDevice<'a>(std::marker::PhantomData<&'a ()>);
 
@@ -1111,8 +1577,26 @@ mod transport {
 
     impl TusbApi {
         pub fn load() -> Result<Self, String> {
-            Err("Direct USB transport currently implemented for Windows TUSBAudio driver".into())
+            Err("Direct USB transport not implemented for this platform".into())
         }
+        #[allow(dead_code)]
+        pub fn list_devices(&self) -> Vec<UsbDeviceInfo> {
+            Vec::new()
+        }
+        pub fn list_devices_passive(&self) -> Option<Vec<UsbDeviceInfo>> {
+            None
+        }
+        pub fn scan_and_open(
+            &self,
+            _: Option<&str>,
+        ) -> (Result<(TusbDevice<'_>, UsbDeviceInfo), String>, Vec<UsbDeviceInfo>) {
+            (Err("Unsupported".into()), Vec::new())
+        }
+        #[allow(dead_code)]
+        pub fn open_device(&self, _: Option<&str>) -> Result<(TusbDevice<'_>, UsbDeviceInfo), String> {
+            Err("Unsupported".into())
+        }
+        #[allow(dead_code)]
         pub fn open_first(&self) -> Result<TusbDevice<'_>, String> {
             Err("Unsupported".into())
         }
@@ -1274,6 +1758,14 @@ fn hw_get_room_eq_band(dev: &TusbDevice<'_>, cs: u8, ch: u8, def_t: i32, def_f: 
     (def_t, def_f, 0.0, def_q)
 }
 
+fn sanitize_orbit_raw(raw: u8) -> i32 {
+    // Hardware Orbit / Impedance modes: 0 = PUNCH, 1 = SMOOTH, 3 = VINTAGE (value 2 is unused).
+    match raw {
+        0 | 1 | 3 => raw as i32,
+        _ => 0,
+    }
+}
+
 fn hw_get_eq_band(dev: &TusbDevice<'_>, cs: u8, ch: u8, def_t: i32, def_f: f64, def_q: f64) -> (i32, f64, f64, f64) {
     if let Ok(b) = dev.vendor_in(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), 8) {
         if b.len() >= 8 {
@@ -1285,8 +1777,8 @@ fn hw_get_eq_band(dev: &TusbDevice<'_>, cs: u8, ch: u8, def_t: i32, def_f: f64, 
             if t == 11 {
                 return (11, def_f, 0.0, def_q);
             }
-            if (1..=14).contains(&t) && (20.0..=20000.0).contains(&f) {
-                return (t, f, g.clamp(-12.0, 12.0), q.clamp(0.1, 20.0));
+            if (1..=14).contains(&t) && (15.0..=24000.0).contains(&f) {
+                return (t, f, g.clamp(-12.0, 12.0), q.clamp(0.1, 24.0));
             }
         }
     }
@@ -1449,6 +1941,7 @@ pub fn write_fn_key_mode(
 /// applies pro studio defaults for monitor preferences on first launch (`!settings.initialized`).
 pub fn build_direct_context(
     dev: &TusbDevice<'_>,
+    pid: u16,
     settings: &DirectUsbSettings,
     custom_fn_binding: Option<[u8; 4]>,
 ) -> DirectContext {
@@ -1474,7 +1967,8 @@ pub fn build_direct_context(
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         })
         .unwrap_or(48000);
-    let mut clk_src = hw_get_u8(dev, ENT_SYSTEM, 0x03, 0, 0) as i32;
+    let raw_clk = hw_get_u8(dev, ENT_SYSTEM, 0x03, 0, 0);
+    let mut clk_src = if raw_clk <= 4 { raw_clk as i32 } else { 0 };
     let buf_size = settings.buffer_size;
 
     // Restore user's saved Audio Engine settings (Sample Rate, Buffer Size, Clock Source) on connect
@@ -1506,16 +2000,17 @@ pub fn build_direct_context(
         let _ = dev.vendor_out(BREQ_PARAM, ENT_DIGITAL, 0x0100, &[settings.opt_mode as u8]);
     }
 
-    // Use exact fixed hardware mixer channel counts for the 4 Audient MK3 models
-    // (never fall back to dynamic USB probing, which can shift Comp Out 11+12 <-> 13+14 on hot-plug).
+    // Use exact fixed hardware mixer channel counts for the 4 Audient MK3 models (match PID first,
+    // fall back to exact model name so e.g. "iD14" can never false-match "iD1").
     let model_upper = model_name.to_ascii_uppercase();
-    let (analog_count, digital_count): (u8, u8) = if model_upper.contains("ID4+") {
-        (4, 16)
-    } else if model_upper.contains("ID1") {
-        (1, 0)
-    } else {
-        // iD2 / iD2+ (and safe MK3 default): 2 analog + 8 digital -> Comp Out 1+2 is always 11+12
-        (2, 8)
+    let (analog_count, digital_count): (u8, u8) = match pid {
+        0x0014 => (1, 0),  // iD1
+        0x0015 => (2, 8),  // iD2
+        0x0016 => (2, 8),  // iD2+
+        0x0018 => (4, 16), // iD4+
+        _ if model_upper == "ID4+" || model_upper.contains("ID4+") => (4, 16),
+        _ if model_upper == "ID1" => (1, 0),
+        _ => (2, 8),
     };
     let total_inputs = analog_count + digital_count;
 
@@ -1527,6 +2022,13 @@ pub fn build_direct_context(
     // Base path of State: [0 (Devices), 0 (Device), 1 (State)]
     let dev_p = vec![0usize, 0usize];
     let state_p = vec![0usize, 0usize, 1usize];
+
+    // Dynamic Talkback source options matching this model's analog mic count
+    let mut tb_opts: Vec<(i32, String)> = vec![(-1, "None".into())];
+    for m in 0..analog_count {
+        tb_opts.push((m as i32, format!("Mic {}", m + 1)));
+    }
+    let tb_refs: Vec<(i32, &str)> = tb_opts.iter().map(|(v, s)| (*v, s.as_str())).collect();
 
     // --- VMs (index 0 under Device) ---
     let vms_node = node(
@@ -1542,16 +2044,16 @@ pub fn build_direct_context(
             lookup_vm(7, &[(0, "Main"), (1, "Alt")]),
             lookup_vm(8, &[(0, "Main Mix"), (1, "Mix A"), (2, "Mix B"), (3, "Virtual Thru")]),
             lookup_vm(9, &[(0, "LEFT"), (1, "CENTRE"), (2, "RIGHT")]),
-            lookup_vm(10, &[(-1, "None"), (0, "Mic 1"), (1, "Mic 2")]),
+            lookup_vm(10, &tb_refs),
             lookup_vm(11, &[(0, "Main Out"), (1, "Inputs")]),
         ],
     );
 
     // --- 0: System ---
     let sys_p = [state_p.as_slice(), &[0]].concat();
-    let global_mute = hw_get_u8(dev, ENT_SYSTEM, 0x0A, 0, 0) as i32;
-    let fp_mtr_src = hw_get_u8(dev, ENT_SYSTEM, 0x0B, 0, 0) as i32;
-    let fn_active = hw_get_u8(dev, ENT_MONITOR, 0x0E, 0, 0) as i32;
+    let global_mute = if hw_get_u8(dev, ENT_SYSTEM, 0x0A, 0, 0) == 1 { 1 } else { 0 };
+    let fp_mtr_src = if hw_get_u8(dev, ENT_SYSTEM, 0x0B, 0, 0) == 1 { 1 } else { 0 };
+    let fn_active = if hw_get_u8(dev, ENT_MONITOR, 0x0E, 0, 0) == 1 { 1 } else { 0 };
     let sys_node = node(
         "System",
         vec![],
@@ -1583,7 +2085,8 @@ pub fn build_direct_context(
 
     // --- 1: DigitalInputs ---
     let dig_p = [state_p.as_slice(), &[1]].concat();
-    let opt_mode = hw_get_u8(dev, ENT_DIGITAL, 0x01, 0, settings.opt_mode as u8) as i32;
+    let raw_opt = hw_get_u8(dev, ENT_DIGITAL, 0x01, 0, settings.opt_mode as u8);
+    let opt_mode = if raw_opt <= 1 { raw_opt as i32 } else { settings.opt_mode };
     let dig_node = node(
         "DigitalInputs",
         vec![],
@@ -1602,7 +2105,8 @@ pub fn build_direct_context(
     input_children.push(param_int("Trim", settings.show_preamp_trim, None, true));
 
     // Child 1: SmartGain node
-    let sg_status = hw_get_u8(dev, ENT_SMARTGAIN, 0x00, 0, 5) as i32;
+    let raw_sg = hw_get_u8(dev, ENT_SMARTGAIN, 0x00, 0, 5);
+    let sg_status = if raw_sg <= 5 { raw_sg as i32 } else { 5 };
     let sg_p = [inputs_p.as_slice(), &[1]].concat();
     input_children.push(node(
         "SmartGain",
@@ -1628,14 +2132,14 @@ pub fn build_direct_context(
 
         if is_analog {
             let raw_gain = hw_get_q88(dev, ENT_INPUTS, 0x00, ch, 0.0);
-            let gain = if (-0.5..=60.0).contains(&raw_gain) { raw_gain.clamp(0.0, 58.0) } else { 0.0 };
+            let gain = if (-0.5..=76.0).contains(&raw_gain) { raw_gain.clamp(0.0, 75.0) } else { 0.0 };
             let raw_trim = hw_get_q88(dev, ENT_INPUTS, 0x02, ch, 0.0);
             let trim = if (-0.5..=16.0).contains(&raw_trim) { raw_trim.clamp(0.0, 15.0) } else { 0.0 };
             let mute = if hw_get_u8(dev, ENT_INPUTS, 0x01, ch, 0) == 1 { 1 } else { 0 };
             let p48 = if hw_get_u8(dev, ENT_INPUTS, 0x05, ch, 0) == 1 { 1 } else { 0 };
             let glow = if hw_get_u8(dev, ENT_INPUTS, 0x03, ch, 0) == 1 { 1 } else { 0 };
             let raw_orbit = hw_get_u8(dev, ENT_INPUTS, 0x04, ch, 0);
-            let orbit = if raw_orbit <= 2 { raw_orbit as i32 } else { 0 };
+            let orbit = sanitize_orbit_raw(raw_orbit);
             let lift = if hw_get_u8(dev, ENT_INPUTS, 0x0A, ch, 0) == 1 { 1 } else { 0 };
             let hpf_en = if hw_get_u8(dev, ENT_INPUTS, 0x0B, ch, 0) == 1 { 1 } else { 0 };
             let armed = if hw_get_u8(dev, ENT_INPUTS, 0x08, ch, 0) == 1 { 1 } else { 0 };
@@ -1665,10 +2169,10 @@ pub fn build_direct_context(
             add_p(param_int("Imp", orbit, None, true), HwBinding::InputBool { ch, cs: 0x04 }, Some((ENT_INPUTS, 0x04)));
             add_p(param_int("AIR", lift, None, true), HwBinding::InputBool { ch, cs: 0x0A }, Some((ENT_INPUTS, 0x0A)));
             add_p(param_int("HMX", glow, None, true), HwBinding::InputBool { ch, cs: 0x03 }, Some((ENT_INPUTS, 0x03)));
-            if ch % 2 == 0 {
+            if ch % 2 == 0 && ch + 1 < analog_count {
                 add_p(param_int("StereoLink", stereo_link, None, true), HwBinding::InputBool { ch, cs: 0x0C }, Some((ENT_INPUTS, 0x0C)));
             }
-            let rec_fx = hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) as i32;
+            let rec_fx = if hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) == 1 { 1 } else { 0 };
             add_p(param_int("RecSrc", rec_fx, None, dsp_editable), HwBinding::InputBool { ch, cs: 0x0D }, Some((ENT_INPUTS, 0x0D)));
 
             // SmartGain arm child (ent=0x01, cs=0x08, ch)
@@ -1678,11 +2182,12 @@ pub fn build_direct_context(
             path_to_hw.insert(sg_ch_p.clone(), HwBinding::SmartGainArm { ch });
             hw_to_path.insert(HwRegKey { entity: ENT_INPUTS, cs: 0x08, ch }, sg_ch_p);
         } else {
-            let trim = hw_get_q88(dev, ENT_INPUTS, 0x02, ch, 0.0);
+            let raw_dtrim = hw_get_q88(dev, ENT_INPUTS, 0x02, ch, 0.0);
+            let trim = if (-12.5..=16.0).contains(&raw_dtrim) { raw_dtrim.clamp(-12.0, 15.0) } else { 0.0 };
             let idx = ch_children.len();
             ch_children.push(param_f64("Trim", trim, None, true));
             path_to_hw.insert([ch_p.as_slice(), &[idx]].concat(), HwBinding::InputTrim { ch });
-            let rec_fx = hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) as i32;
+            let rec_fx = if hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) == 1 { 1 } else { 0 };
             let r_idx = ch_children.len();
             ch_children.push(param_int("RecSrc", rec_fx, None, dsp_editable));
             path_to_hw.insert([ch_p.as_slice(), &[r_idx]].concat(), HwBinding::InputBool { ch, cs: 0x0D });
@@ -1859,11 +2364,11 @@ pub fn build_direct_context(
     // --- 3: MonitorControl ---
     let mc_p = [state_p.as_slice(), &[3]].concat();
     let main_vol = hw_get_q88(dev, ENT_MONITOR, 0x0A, 0, -35.0);
-    let main_mute = hw_get_u8(dev, ENT_MONITOR, 0x02, 0, 0) as i32;
-    let dim = hw_get_u8(dev, ENT_MONITOR, 0x03, 0, 0) as i32;
-    let mono = hw_get_u8(dev, ENT_MONITOR, 0x00, 0, 0) as i32;
-    let mid_side = hw_get_u8(dev, ENT_MONITOR, 0x01, 0, 0) as i32;
-    let talkback = hw_get_u8(dev, ENT_MONITOR, 0x05, 0, 0) as i32;
+    let main_mute = if hw_get_u8(dev, ENT_MONITOR, 0x02, 0, 0) == 1 { 1 } else { 0 };
+    let dim = if hw_get_u8(dev, ENT_MONITOR, 0x03, 0, 0) == 1 { 1 } else { 0 };
+    let mono = if hw_get_u8(dev, ENT_MONITOR, 0x00, 0, 0) == 1 { 1 } else { 0 };
+    let mid_side = if hw_get_u8(dev, ENT_MONITOR, 0x01, 0, 0) == 1 { 1 } else { 0 };
+    let talkback = if hw_get_u8(dev, ENT_MONITOR, 0x05, 0, 0) == 1 { 1 } else { 0 };
     let raw_dim_atten = hw_get_q88(dev, ENT_MONITOR, 0x04, 0, settings.dim_atten);
     let dim_atten = if raw_dim_atten <= -127.5 && settings.dim_atten > -127.5 {
         let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x0400, &db_to_q88(settings.dim_atten));
@@ -1879,7 +2384,11 @@ pub fn build_direct_context(
         raw_ref_vol
     };
     let raw_alt_trim = hw_get_q88(dev, ENT_MONITOR, 0x08, 0, 0.0);
-    let alt_trim = if (-13.0..=13.0).contains(&raw_alt_trim) { raw_alt_trim.clamp(-12.0, 12.0) } else { 0.0 };
+    let alt_trim = if (-128.5..=12.5).contains(&raw_alt_trim) {
+        raw_alt_trim.clamp(-128.0, 12.0)
+    } else {
+        0.0
+    };
     let speaker_sel = if hw_get_u8(dev, ENT_MONITOR, 0x07, 0, 0) == 1 { 1 } else { 0 };
 
     let hp1_vol = hw_get_q88(dev, ENT_OUTPUTS, 0x01, 4, -28.0).clamp(-128.0, 0.0);
@@ -2114,10 +2623,26 @@ pub fn build_direct_context(
 
     let routers_node = node("Routers", vec![], vec![out_router, lb_router]);
 
-    // --- 5: Mixer (4 buses × 9 pairs = 18 sources) ---
+    // --- 5: Mixer (4 buses; pair inputs separately from host/reverb so odd input counts like iD1 never shift stereo pairs) ---
     let mixer_p = [state_p.as_slice(), &[5]].concat();
     let total_sources = (total_inputs as usize) + 8; // inputs + 6 host + 2 reverb
-    let num_pairs = (total_sources + 1) / 2;
+    let mut pair_specs: Vec<(u8, Option<u8>, bool, bool)> = Vec::new(); // (src0, src1, is_host, is_reverb)
+    let mut idx = 0u8;
+    while idx < analog_count {
+        let second = if idx + 1 < analog_count { Some(idx + 1) } else { None };
+        pair_specs.push((idx, second, false, false));
+        idx += if second.is_some() { 2 } else { 1 };
+    }
+    while idx < total_inputs {
+        let second = if idx + 1 < total_inputs { Some(idx + 1) } else { None };
+        pair_specs.push((idx, second, false, false));
+        idx += if second.is_some() { 2 } else { 1 };
+    }
+    for h in 0..3u8 {
+        let base = total_inputs + h * 2;
+        pair_specs.push((base, Some(base + 1), true, false));
+    }
+    pair_specs.push((total_inputs + 6, Some(total_inputs + 7), false, true));
 
     let mut mix_children: Vec<ValueTreeNode> = Vec::new();
     let mut unsynced_mixer: Vec<(u8, u8)> = Vec::new();
@@ -2131,13 +2656,11 @@ pub fn build_direct_context(
         let cs_l = bus * 2 + 1;
         let cs_r = bus * 2 + 2;
 
-        for pair in 0..num_pairs {
+        for (pair, &(src0, src1_opt, is_host_pair, is_reverb_pair)) in pair_specs.iter().enumerate() {
             let pair_ci = bus_children.len();
             let pair_p = [bus_p.as_slice(), &[pair_ci]].concat();
-            let src0 = (pair * 2) as u8;
-            let src1 = (pair * 2 + 1) as u8;
 
-            // Retry crosspoint reads briefly: right after a hot-plug the iD2 can NAK reads while it
+            // Retry crosspoint reads briefly: right after a hot-plug the iD can NAK reads while it
             // finishes booting, and a failed read must never be mistaken for a real -inf fader.
             let read_xp = |src: u8| -> Option<(f64, i32)> {
                 for attempt in 0..3 {
@@ -2154,25 +2677,32 @@ pub fn build_direct_context(
                 None
             };
             let xp0 = read_xp(src0);
-            let xp1 = read_xp(src1);
-            let is_reverb_pair = pair == num_pairs - 1;
-            let is_host_pair = !is_reverb_pair && (src0 >= total_inputs);
-            let stereo_default = if is_host_pair || is_reverb_pair { 1 } else { 0 };
+            let xp1 = src1_opt.and_then(read_xp);
+            let stereo_default = if (is_host_pair || is_reverb_pair) && src1_opt.is_some() { 1 } else { 0 };
             let pair_key = format!("{bus}:{pair}");
-            let stereo_link = settings
-                .mixer_links
-                .get(&pair_key)
-                .copied()
-                .unwrap_or(stereo_default);
+            let stereo_link = if src1_opt.is_some() {
+                settings
+                    .mixer_links
+                    .get(&pair_key)
+                    .copied()
+                    .unwrap_or(stereo_default)
+            } else {
+                0
+            };
 
             let ch0_name = if is_reverb_pair { "Reverb L".into() } else { format!("Ch {}", src0 + 1) };
-            let ch1_name = if is_reverb_pair { "Reverb R".into() } else { format!("Ch {}", src1 + 1) };
+            let ch1_name = if is_reverb_pair {
+                "Reverb R".into()
+            } else if let Some(s1) = src1_opt {
+                format!("Ch {}", s1 + 1)
+            } else {
+                String::new()
+            };
 
             let mut restore_ch = |src: u8, hw: Option<(f64, i32)>| -> (f64, i32, i32) {
                 let key = format!("{bus}:{src}");
                 let saved_m = settings.mixer_mutes.get(&key).copied();
                 let Some((hw_v, hw_p)) = hw else {
-                    // Unreadable: fall back to the last saved session and push it to hardware after build
                     unsynced_mixer.push((bus, src));
                     let m = saved_m.unwrap_or(if bus == 3 { 1 } else { 0 });
                     let v = settings
@@ -2200,39 +2730,37 @@ pub fn build_direct_context(
                 }
             };
             let (v0, p0, m0) = restore_ch(src0, xp0);
-            let (v1, p1, m1) = restore_ch(src1, xp1);
-
-            let pair_node = node(
-                "Pair",
-                vec![("index", JuceVar::Int(pair as i32))],
-                vec![
-                    param_int("StereoLink", stereo_link, None, true),
-                    node(
-                        "Channel",
-                        vec![("index", JuceVar::Int(0)), ("name", JuceVar::String(ch0_name))],
-                        vec![
-                            param_f64("Vol", v0, None, true),
-                            param_int("Pan", p0, None, true),
-                            param_int("Mute", m0, None, true),
-                            param_int("Solo", 0, None, true),
-                        ],
-                    ),
-                    node(
-                        "Channel",
-                        vec![("index", JuceVar::Int(1)), ("name", JuceVar::String(ch1_name))],
-                        vec![
-                            param_f64("Vol", v1, None, true),
-                            param_int("Pan", p1, None, true),
-                            param_int("Mute", m1, None, true),
-                            param_int("Solo", 0, None, true),
-                        ],
-                    ),
-                ],
-            );
+            let mut pair_children = vec![
+                param_int("StereoLink", stereo_link, None, src1_opt.is_some()),
+                node(
+                    "Channel",
+                    vec![("index", JuceVar::Int(0)), ("name", JuceVar::String(ch0_name))],
+                    vec![
+                        param_f64("Vol", v0, None, true),
+                        param_int("Pan", p0, None, true),
+                        param_int("Mute", m0, None, true),
+                        param_int("Solo", 0, None, true),
+                    ],
+                ),
+            ];
+            if let Some(src1) = src1_opt {
+                let (v1, p1, m1) = restore_ch(src1, xp1);
+                pair_children.push(node(
+                    "Channel",
+                    vec![("index", JuceVar::Int(1)), ("name", JuceVar::String(ch1_name))],
+                    vec![
+                        param_f64("Vol", v1, None, true),
+                        param_int("Pan", p1, None, true),
+                        param_int("Mute", m1, None, true),
+                        param_int("Solo", 0, None, true),
+                    ],
+                ));
+            }
+            let pair_node = node("Pair", vec![("index", JuceVar::Int(pair as i32))], pair_children);
             bus_children.push(pair_node);
 
-            for (side, src) in [(0u8, src0), (1u8, src1)] {
-                let ci = (side + 1) as usize;
+            let mut bind_ch = |side: usize, src: u8| {
+                let ci = side + 1;
                 let vp = [pair_p.as_slice(), &[ci, 0]].concat();
                 let pp = [pair_p.as_slice(), &[ci, 1]].concat();
                 let mp = [pair_p.as_slice(), &[ci, 2]].concat();
@@ -2243,6 +2771,10 @@ pub fn build_direct_context(
                 path_to_hw.insert(mp.clone(), b.clone());
                 path_to_hw.insert(sp, b);
                 mixer_ch_paths.insert((bus, src), MixerChPaths { vol: vp, pan: pp, mute: mp });
+            };
+            bind_ch(0, src0);
+            if let Some(src1) = src1_opt {
+                bind_ch(1, src1);
             }
         }
         // Attach Reverb Engine parameters directly on Bus 3 ("Reverb") so mixer.js inspector finds them
@@ -2291,7 +2823,7 @@ pub fn build_direct_context(
     let mut out_children = Vec::new();
     for ch in 0..4u8 {
         let vol = hw_get_q88(dev, ENT_OUTPUTS, 0x01, ch, 0.0);
-        let mute = hw_get_u8(dev, ENT_OUTPUTS, 0x02, ch, 0) as i32;
+        let mute = if hw_get_u8(dev, ENT_OUTPUTS, 0x02, ch, 0) == 1 { 1 } else { 0 };
         out_children.push(node(
             "Channel",
             vec![("name", JuceVar::String(out_names[ch as usize].into()))],
@@ -2316,11 +2848,18 @@ pub fn build_direct_context(
         ],
     );
 
+    let device_id = if !serial.is_empty() {
+        serial.clone()
+    } else {
+        model_name.clone()
+    };
+
     let device_node = node(
         "Device",
         vec![
             ("name", JuceVar::String(model_name.clone())),
             ("serial", JuceVar::String(serial.clone())),
+            ("deviceId", JuceVar::String(device_id.clone())),
             ("backend", JuceVar::String("direct_usb".into())),
         ],
         vec![vms_node, state_node],
@@ -2337,10 +2876,12 @@ pub fn build_direct_context(
 
     let mut ctx = DirectContext {
         tree,
+        device_id,
         device_name: model_name,
         serial,
         sample_rate: sr,
         analog_count,
+        digital_count,
         path_to_hw,
         hw_to_path,
         last_watched: HashMap::new(),
@@ -2388,6 +2929,21 @@ pub fn build_direct_context(
     }
     // Seed watched front-panel registers with initial hardware values
     let _ = poll_watched_front_panel(dev, &mut ctx, true);
+    ctx
+}
+
+/// Build a Direct USB context for a specific opened Audient MK3 unit (`iD1`, `iD2`, `iD2+`, `iD4+`).
+pub fn build_direct_context_for_device(
+    dev: &TusbDevice<'_>,
+    info: &UsbDeviceInfo,
+    settings: &DirectUsbSettings,
+    custom_fn_binding: Option<[u8; 4]>,
+) -> DirectContext {
+    let mut ctx = build_direct_context(dev, info.pid, settings, custom_fn_binding);
+    ctx.device_id = info.id.clone();
+    if let Some(dev_node) = ctx.tree.get_path_mut(&[0, 0]) {
+        dev_node.props.insert("deviceId".into(), JuceVar::String(info.id.clone()));
+    }
     ctx
 }
 
@@ -3177,12 +3733,22 @@ pub fn load_boot_state(dev: &TusbDevice<'_>) -> Result<(), u32> {
     dev.vendor_out(BREQ_SYS_CMD, ENT_SYSTEM, SYS_CMD_LOAD_BOOT_STATE, &[0])
 }
 
-/// Poll all 4 live hardware meter blocks (`bReq=4`, `wVal=0..3`) and return a standard `MeterFrame`.
-pub fn poll_hardware_meters(dev: &TusbDevice<'_>) -> Result<MeterFrame, u32> {
-    let b0 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0000, 36)?;
+/// Poll all 4 live hardware meter blocks (`bReq=4`, `wVal=0..3`) and return a standard `MeterFrame`,
+/// dynamically sized to the connected MK3 model's `analog_count` and `digital_count`.
+pub fn poll_hardware_meters(
+    dev: &TusbDevice<'_>,
+    analog_count: u8,
+    digital_count: u8,
+) -> Result<MeterFrame, u32> {
+    let a = analog_count as usize;
+    let d = digital_count as usize;
+    let total_inputs = a + d;
+    let total_sources = total_inputs + 8; // inputs + 6 host + 2 reverb
+
+    let b0 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0000, (total_sources * 2) as u16)?;
     let b1 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0001, 16)?;
     let b2 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0002, 12)?;
-    let b3 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0003, 20)?;
+    let b3 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0003, (total_inputs * 2).max(2) as u16)?;
 
     let parse_dbfs = |raw: &[u8]| -> Vec<f64> {
         raw.chunks_exact(2)
@@ -3195,13 +3761,15 @@ pub fn poll_hardware_meters(dev: &TusbDevice<'_>) -> Result<MeterFrame, u32> {
             .collect()
     };
 
-    let m0 = parse_dbfs(&b0); // 18 ch: 0..2 analogue, 2..10 digital, 10..16 host, 16..18 reverb
+    let m0 = parse_dbfs(&b0);
     let mixbus = parse_dbfs(&b1); // 8 ch: Main L/R, Mix A L/R, Mix B L/R, Reverb L/R
     let room = parse_dbfs(&b2); // 6 ch: Main Out L/R, Alt L/R, HP1 L/R
-    let comp_gr = parse_gr(&b3); // 10 ch: Input comp GR
+    let comp_gr = parse_gr(&b3); // total_inputs ch: Input comp GR
 
     let slice_or = |v: &[f64], start: usize, end: usize| -> Vec<f64> {
-        if v.len() >= end {
+        if end <= start {
+            Vec::new()
+        } else if v.len() >= end {
             v[start..end].to_vec()
         } else {
             vec![-128.0; end - start]
@@ -3209,10 +3777,10 @@ pub fn poll_hardware_meters(dev: &TusbDevice<'_>) -> Result<MeterFrame, u32> {
     };
 
     Ok(MeterFrame {
-        analogue: slice_or(&m0, 0, 2),
-        digital: slice_or(&m0, 2, 10),
-        host: slice_or(&m0, 10, 16),
-        reverb: slice_or(&m0, 16, 18),
+        analogue: slice_or(&m0, 0, a),
+        digital: slice_or(&m0, a, total_inputs),
+        host: slice_or(&m0, total_inputs, total_inputs + 6),
+        reverb: slice_or(&m0, total_inputs + 6, total_inputs + 8),
         mixbus,
         room,
         comp_gr,
@@ -3295,6 +3863,27 @@ mod tests {
         assert_eq!(back.comp_blend.get(&0), Some(&0.5));
         assert_eq!(back.main_src, 2);
         assert_eq!(back.lb_virt_out, 1);
+    }
+
+    #[test]
+    fn orbit_and_mk3_pid_classification() {
+        // Orbit hardware codes: 0=PUNCH, 1=SMOOTH, 3=VINTAGE (2 and 0xFF must normalize to PUNCH)
+        assert_eq!(sanitize_orbit_raw(0), 0);
+        assert_eq!(sanitize_orbit_raw(1), 1);
+        assert_eq!(sanitize_orbit_raw(3), 3);
+        assert_eq!(sanitize_orbit_raw(2), 0);
+        assert_eq!(sanitize_orbit_raw(0xFF), 0);
+
+        // MK3 PIDs + transient PID==0 product fallback + strict non-MK3 rejection
+        assert_eq!(classify_mk3_pid(0x0014, ""), Some("iD1".into()));
+        assert_eq!(classify_mk3_pid(0x0015, "Audient iD2"), Some("iD2".into()));
+        assert_eq!(classify_mk3_pid(0x0016, "Audient iD2+"), Some("iD2+".into()));
+        assert_eq!(classify_mk3_pid(0x0018, "AUDIENT iD4+"), Some("iD4+".into()));
+        assert_eq!(classify_mk3_pid(0x0000, "Audient iD2"), Some("iD2".into()));
+        assert_eq!(classify_mk3_pid(0x0000, "Audient iD4+"), Some("iD4+".into()));
+        assert_eq!(classify_mk3_pid(0x0000, "Audient iD4 MKII"), None);
+        assert_eq!(classify_mk3_pid(0x0009, "Audient iD4 MKII"), None);
+        assert_eq!(classify_mk3_pid(0x0000, "Audient iD14"), None);
     }
 
     #[test]

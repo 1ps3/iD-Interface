@@ -1071,6 +1071,7 @@ html.is-snapped body {
 }
 
 .brand-model {
+  font-family: inherit;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.7px;
@@ -1080,6 +1081,9 @@ html.is-snapped body {
   padding: 2px 9px;
   border-radius: 7px;
   pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .top-nav-tabs {
@@ -9646,4 +9650,101 @@ html.tray-menu-page body {
 
 :root[data-theme="mono"] .knob-svg.is-muted .pointer {
   stroke: #ffffff;
+}
+
+/* Multi-Device Top-Bar Switcher Button */
+button.brand-model {
+  appearance: none;
+  cursor: default;
+  max-width: 170px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+button.brand-model > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brand-model.is-switcher {
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  cursor: pointer;
+}
+
+:root[data-theme="liquidglass"] .brand-model.is-switcher {
+  cursor: default;
+}
+
+button.brand-model.is-switcher:hover,
+button.brand-model.is-switcher.select-open {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+:root[data-light-ui="true"] button.brand-model.is-switcher:hover,
+:root[data-light-ui="true"] button.brand-model.is-switcher.select-open {
+  color: #14171d;
+  border-color: #b7becb;
+  background: #e6e9f0;
+}
+
+:root[data-theme="liquidglass"] button.brand-model.is-switcher:hover,
+:root[data-theme="liquidglass"] button.brand-model.is-switcher.select-open {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme="liquidglass"][data-glass-scheme="light"] button.brand-model.is-switcher:hover,
+:root[data-theme="liquidglass"][data-glass-scheme="light"] button.brand-model.is-switcher.select-open {
+  color: #1d1d1f;
+  border-color: rgba(0, 0, 0, 0.18);
+  background: rgba(0, 0, 0, 0.08);
+}
+
+button.brand-model > * {
+  pointer-events: none;
+}
+
+.brand-chev {
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+/* Single-channel mono strip (e.g. Audient iD1 Mic 1) */
+.mixer-pair.is-single-mono {
+  width: 108px;
+}
+
+.mixer-pair.is-single-mono .pair-center-divider,
+.mixer-pair.is-single-mono .pair-plus-glyph,
+.mixer-pair.is-single-mono .head-right,
+.mixer-pair.is-single-mono .pan-link-connector,
+.mixer-pair.is-single-mono .pan-right,
+.mixer-pair.is-single-mono .ms-right,
+.mixer-pair.is-single-mono .pair-peak-cell:last-child,
+.mixer-pair.is-single-mono .slot-meter-1,
+.mixer-pair.is-single-mono .slot-fader-1,
+.mixer-pair.is-single-mono .db-right {
+  display: none;
+}
+
+.mixer-pair.is-single-mono .pair-head-row,
+.mixer-pair.is-single-mono .pair-ms-area {
+  grid-template-columns: 1fr;
+}
+
+.mixer-pair.is-single-mono .pair-pan-bridge {
+  justify-content: center;
+}
+
+.mixer-pair.is-single-mono .pair-peak-cell:first-child,
+.mixer-pair.is-single-mono .pair-db-row .db-left {
+  left: 50%;
 }
