@@ -168,33 +168,37 @@ export function createSettingsView(container, store, callbacks = {}) {
       renderThemeStudio();
     });
 
-    themeCard.querySelectorAll("#setCompactLedSeg .seg-btn").forEach((btn) => {
+    const ledBtns = Array.from(themeCard.querySelectorAll("#setCompactLedSeg .seg-btn"));
+    ledBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.led;
         store.saveUiPref("compactTheme", mode);
+        ledBtns.forEach((b) => b.classList.toggle("active", b === btn));
         if (callbacks.onCompactLedChange) callbacks.onCompactLedChange(mode);
-        renderThemeStudio();
       });
     });
 
-    themeCard.querySelector("#togRmsMeters").addEventListener("click", () => {
+    const togRms = themeCard.querySelector("#togRmsMeters");
+    togRms.addEventListener("click", () => {
       const next = !(store.getUiPref("rmsMeters", true) !== false);
       store.saveUiPref("rmsMeters", next);
       document.documentElement.dataset.rms = next ? "on" : "off";
-      renderThemeStudio();
+      togRms.classList.toggle("on", next);
     });
 
-    themeCard.querySelector("#togCompactWave").addEventListener("click", () => {
+    const togWave = themeCard.querySelector("#togCompactWave");
+    togWave.addEventListener("click", () => {
       const next = !(store.getUiPref("compactWave", true) !== false);
       store.saveUiPref("compactWave", next);
+      togWave.classList.toggle("on", next);
       if (callbacks.onCompactWaveChange) callbacks.onCompactWaveChange(next);
-      renderThemeStudio();
     });
 
-    themeCard.querySelector("#togHotkeys").addEventListener("click", () => {
+    const togHotkeys = themeCard.querySelector("#togHotkeys");
+    togHotkeys.addEventListener("click", () => {
       const next = !(store.getUiPref("hotkeysEnabled", true) !== false);
       store.saveUiPref("hotkeysEnabled", next);
-      renderThemeStudio();
+      togHotkeys.classList.toggle("on", next);
     });
   }
 

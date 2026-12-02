@@ -4,6 +4,12 @@ import { store, pathKey } from "./store.js";
 import { applyThemeToDocument } from "./themes.js";
 import { checkForGithubUpdate } from "./updater.js";
 import { initCustomSelects, openCustomMenu, closeCustomMenu } from "./components/select.js";
+import {
+  initStudioTactile,
+  syncSliderFill,
+  scheduleSliderFillSync,
+  syncAllSlidingPills,
+} from "./components/tactile.js";
 import { createCompactWidget } from "./views/compact.js";
 import { createMasterDock } from "./views/master-dock.js";
 import { createMixerView } from "./views/mixer.js";
@@ -24,7 +30,7 @@ document.documentElement.dataset.platform = isMacOS ? "macos" : "windows";
 if (isMacOS) applyThemeToDocument("liquidglass");
 let isFullMode = true;
 let isPinnedFull = false;
-let isPinnedCompact = true;
+let isPinnedCompact = false;
 let isModeSwitching = false;
 
 const shell = document.getElementById("appShell");
@@ -37,6 +43,7 @@ const btnPin = document.getElementById("btnPin");
 const btnPinCompact = document.getElementById("btnPinCompact");
 
 initCustomSelects();
+initStudioTactile();
 
 // Universal hover scroll-wheel control for all <input type="range"> sliders
 // Steps by 1 whole number per wheel notch (hold Shift for native fine step, e.g. 0.1 dB / 0.05 ms)
@@ -60,6 +67,7 @@ document.addEventListener(
     next = !e.shiftKey && deltaStep === 1 ? Math.round(next) : Math.round(next * 100) / 100;
     if (next !== cur) {
       el.value = String(next);
+      syncSliderFill(el);
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }
@@ -374,6 +382,10 @@ function selectTab(tabId, persist = true) {
   navBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === valid));
   viewPanes.forEach((p) => p.classList.toggle("active", p.dataset.pane === valid));
   if (persist) store.saveUiPref("activeTab", valid);
+  requestAnimationFrame(() => {
+    syncAllSlidingPills(true);
+    scheduleSliderFillSync();
+  });
 }
 
 navBtns.forEach((btn) => {
@@ -506,6 +518,7 @@ createRoutingView(document.getElementById("paneRouting"), store);
 createSettingsView(document.getElementById("paneSettings"), store, {
   onThemeChange() {
     compactWidget.refreshTheme();
+    requestAnimationFrame(() => syncAllSlidingPills(true));
   },
   onCompactLedChange(mode) {
     compactWidget.setTheme(mode);
@@ -649,6 +662,8 @@ store.onStatus((connected) => {
 store.onSnapshot(() => {
   closeCustomMenu();
   syncTopbar();
+  scheduleSliderFillSync();
+  requestAnimationFrame(() => syncAllSlidingPills(true));
 });
 
 store.onDevices(() => {
@@ -661,6 +676,7 @@ store.onParam((changedPath) => {
   if ([p.sampleRate, p.bufferSize, p.clockSource].some((wp) => wp && pathKey(wp) === k)) {
     syncTopbar();
   }
+  scheduleSliderFillSync();
 });
 
 store.onUiPrefs((prefs) => {

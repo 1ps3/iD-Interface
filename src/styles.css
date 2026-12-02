@@ -1828,21 +1828,65 @@ html.is-snapped body {
    SCROLLBARS & SHARED CONTROLS
    ========================= */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 9px;
+  height: 9px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0d0d0d;
+  background: transparent;
+  margin: 6px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2b2b2b;
+  background: var(--scrollbar-thumb, rgba(255, 255, 255, 0.17));
   border-radius: 999px;
+  border: 2.5px solid transparent;
+  background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3d3d3d;
+  background: var(--scrollbar-thumb-hover, rgba(255, 255, 255, 0.32));
+  border: 2.5px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.rt-eq-panel::-webkit-scrollbar {
+  width: 8px;
+}
+
+.rt-eq-panel::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 12px 0;
+}
+
+.rt-eq-panel::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb, rgba(255, 255, 255, 0.18));
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.rt-eq-panel::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover, rgba(255, 255, 255, 0.34));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+/* Strip harsh white native OS spinner boxes on <input type="number"> */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
 }
 
 .knob-svg.disabled {
@@ -6695,12 +6739,9 @@ html.is-snapped body {
     0 0 0 4px color-mix(in srgb, var(--dot-col, #2dd4bf) 36%, transparent);
 }
 
-:root[data-light-ui="true"] ::-webkit-scrollbar-track {
-  background: #e7e9ee;
-}
-
-:root[data-light-ui="true"] ::-webkit-scrollbar-thumb {
-  background: #c2c8d4;
+:root[data-light-ui="true"] {
+  --scrollbar-thumb: rgba(20, 28, 45, 0.2);
+  --scrollbar-thumb-hover: rgba(20, 28, 45, 0.36);
 }
 
 :root[data-light-ui="true"] .hw-meter-tag {
@@ -9747,4 +9788,896 @@ button.brand-model > * {
 .mixer-pair.is-single-mono .pair-peak-cell:first-child,
 .mixer-pair.is-single-mono .pair-db-row .db-left {
   left: 50%;
+}
+
+/* =========================================================================
+   DESIGN SYSTEM STYLE-GUIDE PASS:
+   - GPU sliding active pills (.ui-seg-pill) on nav/bus/segmented controls
+   - Contrast-safe recessed .mini-slider tracks + live --slider-pct fill
+   - Tactile spring .switch-toggle + row illumination
+   - rAF cursor hover spotlights & theme-aware click confirmation flashes
+   - Strictly bypassed on macOS Liquid Glass (100% pure Apple HIG preserved)
+   ========================================================================= */
+
+:root {
+  --scrollbar-thumb: rgba(255, 255, 255, 0.17);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.32);
+  --slider-track: rgba(255, 255, 255, 0.12);
+  --slider-track-border: rgba(255, 255, 255, 0.06);
+  --slider-fill: #e4e4ec;
+  --slider-accent: #7dd3fc;
+  --btn-spot: rgba(255, 255, 255, 0.14);
+  --btn-spot-active: rgba(0, 0, 0, 0.09);
+  --btn-hover-glow: 0 0 12px rgba(255, 255, 255, 0.06), 0 2px 7px rgba(0, 0, 0, 0.3);
+  /* Neutral buttons flash crisp neutral white on dark studio themes (colored buttons flash their own exact color) */
+  --btn-flash-color: rgba(255, 255, 255, 0.92);
+}
+
+/* Per-theme signature tactile tokens (contrast-verified across all 9 Studio themes) */
+:root[data-theme="daylight"] {
+  --slider-track: rgba(20, 28, 45, 0.15);
+  --slider-track-border: rgba(20, 28, 45, 0.07);
+  --slider-fill: #181a20;
+  --slider-accent: #2563eb;
+  --btn-spot: rgba(20, 28, 45, 0.085);
+  --btn-spot-active: rgba(255, 255, 255, 0.18);
+  --btn-hover-glow: 0 2px 10px rgba(20, 28, 45, 0.11), 0 0 0 1px rgba(20, 28, 45, 0.05);
+  --btn-flash-color: #181a20;
+}
+
+:root[data-theme="mono"] {
+  --slider-accent: #ffffff;
+  --btn-flash-color: #ffffff;
+  --btn-hover-glow: 0 0 12px rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.36);
+}
+
+:root[data-theme="prism"] {
+  --slider-accent: #818cf8;
+  --btn-spot: rgba(168, 180, 255, 0.18);
+  --btn-hover-glow: 0 0 14px rgba(129, 140, 248, 0.16), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --btn-flash-color: rgba(236, 240, 255, 0.92);
+}
+
+:root[data-theme="audient"] {
+  --slider-accent: #2dd4bf;
+}
+
+:root[data-theme="vintage"] {
+  --slider-accent: #f5c156;
+  --btn-spot: rgba(245, 200, 110, 0.16);
+  --btn-hover-glow: 0 0 14px rgba(245, 193, 86, 0.14), 0 2px 7px rgba(0, 0, 0, 0.34);
+  --btn-flash-color: #f4ece1;
+}
+
+:root[data-theme="brushed"] {
+  --slider-accent: #93c5fd;
+}
+
+:root[data-theme="carbon"] {
+  --slider-accent: #38bdf8;
+}
+
+:root[data-theme="powdercoat"] {
+  --slider-accent: #67e8f9;
+}
+
+:root[data-theme="liquidglass"] {
+  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.38);
+}
+
+:root[data-theme="liquidglass"][data-glass-scheme="light"] {
+  --scrollbar-thumb: rgba(0, 0, 0, 0.2);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.36);
+}
+
+/* --- GPU-Composited Sliding Active Pills (Studio + Native macOS Liquid Glass) --- */
+.bus-tabs,
+.seg-group,
+.dsp-ch-tabs {
+  position: relative;
+}
+
+.top-nav-tabs > .nav-item,
+.bus-tabs > .bus-tab,
+.seg-group > .seg-btn,
+.dsp-ch-tabs > .seg-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.ui-seg-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 7px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease;
+}
+
+[data-has-pill="true"] > .nav-item.active,
+[data-has-pill="true"] > .bus-tab.active,
+[data-has-pill="true"] > .seg-btn.active {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .ui-seg-pill {
+  background: #181a20;
+  box-shadow: 0 1px 4px rgba(18, 28, 48, 0.22);
+}
+
+:root[data-theme="liquidglass"] .ui-seg-pill {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.17);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+:root[data-theme="liquidglass"][data-glass-scheme="light"] .ui-seg-pill {
+  background: #ffffff;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.12),
+    0 0.5px 1px rgba(0, 0, 0, 0.06);
+}
+
+/* --- Pro Studio .mini-slider (4px locked track in 18px hit area, exact thumb-center fill, zero hover thickness jump) --- */
+:root:not([data-theme="liquidglass"]) .mini-slider {
+  --slider-track-h: 4px;
+  --slider-thumb: 14px;
+  --slider-bar: var(--slider-fill);
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled) {
+  --slider-bar: #ffffff;
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .mini-slider.is-dragging {
+  --slider-bar: var(--slider-accent);
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider::-webkit-slider-runnable-track {
+  height: var(--slider-track-h);
+  border-radius: 999px;
+  border: none;
+  background:
+    linear-gradient(
+      90deg,
+      var(--slider-bar) 0 calc(var(--slider-has-fill, 0) * var(--slider-thumb) / 2 + var(--slider-frac, 0) * (100% - var(--slider-thumb))),
+      transparent calc(var(--slider-has-fill, 0) * var(--slider-thumb) / 2 + var(--slider-frac, 0) * (100% - var(--slider-thumb)))
+    ),
+    var(--slider-track);
+  box-shadow: inset 0 0 0 1px var(--slider-track-border);
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled)::-webkit-slider-runnable-track {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:active:not(:disabled)::-webkit-slider-runnable-track,
+:root:not([data-theme="liquidglass"]) .mini-slider.is-dragging::-webkit-slider-runnable-track {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--slider-accent) 42%, transparent),
+    0 0 8px color-mix(in srgb, var(--slider-accent) 18%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider::-webkit-slider-thumb {
+  width: var(--slider-thumb);
+  height: var(--slider-thumb);
+  margin-top: calc((var(--slider-track-h) - var(--slider-thumb)) / 2);
+  border-radius: 50%;
+  background: linear-gradient(180deg, #ffffff 0%, #e4e4ec 100%);
+  border: none;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.45),
+    0 1px 4px rgba(0, 0, 0, 0.52);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.1);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.45),
+    0 0 0 4px rgba(255, 255, 255, 0.14),
+    0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:active:not(:disabled)::-webkit-slider-thumb,
+:root:not([data-theme="liquidglass"]) .mini-slider.is-dragging::-webkit-slider-thumb {
+  transform: scale(1.16);
+  box-shadow:
+    0 0 0 1.5px var(--slider-accent),
+    0 0 0 5px color-mix(in srgb, var(--slider-accent) 26%, transparent),
+    0 2px 7px rgba(0, 0, 0, 0.6);
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:focus-visible {
+  outline: none;
+}
+
+:root:not([data-theme="liquidglass"]) .mini-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--bg-card),
+    0 0 0 4px var(--slider-accent);
+}
+
+/* Studio Daylight slider contrast: crisp white machined cap with dark charcoal rim */
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider {
+  background: transparent;
+  box-shadow: none;
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled) {
+  --slider-bar: #181a20;
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled)::-webkit-slider-runnable-track {
+  box-shadow: inset 0 0 0 1px rgba(20, 28, 45, 0.16);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider::-webkit-slider-thumb {
+  background: #ffffff;
+  border: none;
+  box-shadow:
+    0 0 0 1.5px #181a20,
+    0 1px 4px rgba(15, 20, 30, 0.22);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider:hover:not(:disabled)::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 1.5px #181a20,
+    0 0 0 4px rgba(24, 26, 32, 0.1),
+    0 1px 5px rgba(15, 20, 30, 0.25);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider:active:not(:disabled)::-webkit-slider-thumb,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider.is-dragging::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 1.5px var(--slider-accent),
+    0 0 0 5px color-mix(in srgb, var(--slider-accent) 22%, transparent),
+    0 1px 5px rgba(15, 20, 30, 0.28);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--bg-card),
+    0 0 0 4px var(--slider-accent);
+}
+
+/* Paired readout live accent while dragging / wheeling sliders */
+.bus-vol-val,
+.hpf-freq-val,
+.comp-val,
+.insp-send-val {
+  transition: color 130ms ease, text-shadow 150ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .bus-vol-val.is-live,
+:root:not([data-theme="liquidglass"]) .hpf-freq-val.is-live,
+:root:not([data-theme="liquidglass"]) .comp-val.is-live,
+:root:not([data-theme="liquidglass"]) .insp-send-val.is-live {
+  color: var(--slider-accent);
+  text-shadow: 0 0 10px color-mix(in srgb, var(--slider-accent) 32%, transparent);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .bus-vol-val.is-live,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .hpf-freq-val.is-live,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .comp-val.is-live,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .insp-send-val.is-live {
+  text-shadow: none;
+}
+
+/* --- Tactile Spring .switch-toggle + Unmistakable ON/OFF State + Row Illumination (Studio Themes Only) --- */
+:root:not([data-theme="liquidglass"]) .switch-toggle {
+  transition: background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle:not(.on) {
+  border-color: var(--border-strong);
+  background: rgba(0, 0, 0, 0.44);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle::after {
+  background: #a4a4b0;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 160ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle.on {
+  background: var(--accent-ok);
+  border-color: var(--accent-ok);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.18),
+    0 0 10px color-mix(in srgb, var(--accent-ok) 28%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle.on::after {
+  transform: translateX(18px);
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle:active:not(:disabled)::after {
+  width: 17px;
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle.on:active:not(:disabled)::after {
+  transform: translateX(15px);
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle:hover:not(.on):not(:disabled),
+:root:not([data-theme="liquidglass"]) .settings-card-row:hover .switch-toggle:not(.on):not(:disabled),
+:root:not([data-theme="liquidglass"]) .theme-wf-item:hover .switch-toggle:not(.on):not(:disabled) {
+  border-color: var(--text-secondary);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.44),
+    0 0 0 3px rgba(255, 255, 255, 0.1);
+}
+
+:root:not([data-theme="liquidglass"]) .switch-toggle.on:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .settings-card-row:hover .switch-toggle.on:not(:disabled),
+:root:not([data-theme="liquidglass"]) .theme-wf-item:hover .switch-toggle.on:not(:disabled) {
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.18),
+    0 0 0 3px color-mix(in srgb, var(--accent-ok) 28%, transparent);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .switch-toggle:not(.on) {
+  background: #cfd5e2;
+  border-color: #b4bccd;
+  box-shadow: inset 0 1px 2px rgba(15, 20, 30, 0.12);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .switch-toggle:not(.on)::after {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 20, 30, 0.24);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .switch-toggle.on {
+  background: #16a34a;
+  border-color: #15803d;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 8px rgba(22, 163, 74, 0.22);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .switch-toggle:hover:not(.on):not(:disabled),
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .settings-card-row:hover .switch-toggle:not(.on):not(:disabled),
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .theme-wf-item:hover .switch-toggle:not(.on):not(:disabled) {
+  border-color: #8f99ad;
+  box-shadow:
+    inset 0 1px 2px rgba(15, 20, 30, 0.12),
+    0 0 0 3px rgba(24, 26, 32, 0.08);
+}
+
+:root[data-theme="mono"] .switch-toggle.on {
+  background: #ffffff;
+  border-color: #ffffff;
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.24);
+}
+
+:root[data-theme="mono"] .switch-toggle.on::after {
+  background: #0b0b0d;
+}
+
+/* --- Cursor-Tracking Hover Spotlight + Universal Click Confirmation Flash (Studio Themes Only) --- */
+:root:not([data-theme="liquidglass"]) .action-btn,
+:root:not([data-theme="liquidglass"]) .mini-pill-btn,
+:root:not([data-theme="liquidglass"]) .mon-btn,
+:root:not([data-theme="liquidglass"]) .ms-btn,
+:root:not([data-theme="liquidglass"]) .link-pill,
+:root:not([data-theme="liquidglass"]) .tone-btn,
+:root:not([data-theme="liquidglass"]) .orbit-btn,
+:root:not([data-theme="liquidglass"]) .icon-btn,
+:root:not([data-theme="liquidglass"]) .compact-chrome-btn,
+:root:not([data-theme="liquidglass"]) .telemetry-btn,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher,
+:root:not([data-theme="liquidglass"]) .dock-wave-btn,
+:root:not([data-theme="liquidglass"]) .nav-item,
+:root:not([data-theme="liquidglass"]) .bus-tab,
+:root:not([data-theme="liquidglass"]) .seg-btn,
+:root:not([data-theme="liquidglass"]) .scene-slot-btn,
+:root:not([data-theme="liquidglass"]) .scene-save-btn,
+:root:not([data-theme="liquidglass"]) .lb-src-btn,
+:root:not([data-theme="liquidglass"]) .rt-profile-card,
+:root:not([data-theme="liquidglass"]) .rt-profile-save-btn,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile,
+:root:not([data-theme="liquidglass"]) .eq-band-pill,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile,
+:root:not([data-theme="liquidglass"]) .custom-select-opt,
+:root:not([data-theme="liquidglass"]) .tray-menu-item,
+:root:not([data-theme="liquidglass"]) .hw-btn,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]),
+:root:not([data-theme="liquidglass"]) .am-peak-pill {
+  position: relative;
+  overflow: hidden;
+}
+
+:root:not([data-theme="liquidglass"]) .action-btn::before,
+:root:not([data-theme="liquidglass"]) .mini-pill-btn::before,
+:root:not([data-theme="liquidglass"]) .mon-btn::before,
+:root:not([data-theme="liquidglass"]) .ms-btn::before,
+:root:not([data-theme="liquidglass"]) .link-pill::before,
+:root:not([data-theme="liquidglass"]) .tone-btn::before,
+:root:not([data-theme="liquidglass"]) .orbit-btn::before,
+:root:not([data-theme="liquidglass"]) .icon-btn::before,
+:root:not([data-theme="liquidglass"]) .compact-chrome-btn::before,
+:root:not([data-theme="liquidglass"]) .telemetry-btn::before,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher::before,
+:root:not([data-theme="liquidglass"]) .dock-wave-btn::before,
+:root:not([data-theme="liquidglass"]) .nav-item::before,
+:root:not([data-theme="liquidglass"]) .bus-tab::before,
+:root:not([data-theme="liquidglass"]) .seg-btn::before,
+:root:not([data-theme="liquidglass"]) .scene-slot-btn::before,
+:root:not([data-theme="liquidglass"]) .scene-save-btn::before,
+:root:not([data-theme="liquidglass"]) .lb-src-btn::before,
+:root:not([data-theme="liquidglass"]) .rt-profile-card::before,
+:root:not([data-theme="liquidglass"]) .rt-profile-save-btn::before,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile::before,
+:root:not([data-theme="liquidglass"]) .eq-band-pill::before,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile::before,
+:root:not([data-theme="liquidglass"]) .custom-select-opt::before,
+:root:not([data-theme="liquidglass"]) .tray-menu-item::before,
+:root:not([data-theme="liquidglass"]) .hw-btn::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch])::before,
+:root:not([data-theme="liquidglass"]) .am-peak-pill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    76px circle at var(--mx, 50%) var(--my, 50%),
+    var(--btn-spot) 0%,
+    transparent 74%
+  );
+  transition: opacity 160ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .lb-src-btn::before,
+:root:not([data-theme="liquidglass"]) .rt-profile-card::before,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch])::before {
+  background: radial-gradient(
+    112px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, var(--pair-accent, var(--btn-flash-color)) 20%, var(--btn-spot)) 0%,
+    transparent 72%
+  );
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head::before,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch])::before {
+  background: radial-gradient(
+    112px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(20, 28, 45, 0.085) 0%,
+    transparent 72%
+  );
+}
+
+:root:not([data-theme="liquidglass"]) .action-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .mini-pill-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .mon-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .ms-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .link-pill:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .tone-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .orbit-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .icon-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .compact-chrome-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .telemetry-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher:hover::before,
+:root:not([data-theme="liquidglass"]) .dock-wave-btn:hover::before,
+:root:not([data-theme="liquidglass"]) .nav-item:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .bus-tab:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .seg-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .scene-slot-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .scene-save-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .lb-src-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .rt-profile-card:hover::before,
+:root:not([data-theme="liquidglass"]) .rt-profile-save-btn:hover::before,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile:hover::before,
+:root:not([data-theme="liquidglass"]) .eq-band-pill:hover::before,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile:hover::before,
+:root:not([data-theme="liquidglass"]) .custom-select-opt:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .tray-menu-item:hover::before,
+:root:not([data-theme="liquidglass"]) .hw-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:hover::before,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):hover::before,
+:root:not([data-theme="liquidglass"]) .am-peak-pill:hover::before {
+  opacity: 1;
+}
+
+/* Inverted spotlight on solid-white active pills in dark studio themes */
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.active::before,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.accent-btn::before,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .nav-item.active::before,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .bus-tab.active::before,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .seg-btn.active::before {
+  background: radial-gradient(
+    76px circle at var(--mx, 50%) var(--my, 50%),
+    var(--btn-spot-active) 0%,
+    transparent 74%
+  );
+}
+
+/* Soft hover shadow lift & physical micro-depress */
+:root:not([data-theme="liquidglass"]) .action-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .mini-pill-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .mon-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .ms-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .tone-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .orbit-btn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .dock-select:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .lb-src-btn:hover:not(.active),
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile:hover:not(.active),
+:root:not([data-theme="liquidglass"]) .rt-profile-card:hover:not(.active) {
+  box-shadow: var(--btn-hover-glow);
+}
+
+:root:not([data-theme="liquidglass"]) .action-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .mini-pill-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .mon-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .ms-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .link-pill:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .tone-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .orbit-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .icon-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .scene-slot-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .scene-save-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.975);
+}
+
+:root:not([data-theme="liquidglass"]) .lb-src-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .rt-profile-card:active,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile:active,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:active,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):active {
+  transform: translateY(0.5px) scale(0.985);
+}
+
+/* Tactile hover glow + crisp accent highlight on clickable mixer strip headers (mono & stereo) */
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]) {
+  transition: background 150ms ease, box-shadow 160ms ease, transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:hover,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):hover {
+  background: color-mix(in srgb, var(--pair-accent, #ffffff) 8%, rgba(255, 255, 255, 0.04));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--pair-accent, #ffffff) 32%, rgba(255, 255, 255, 0.14)),
+    0 0 12px color-mix(in srgb, var(--pair-accent, #ffffff) 14%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-inspected,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-inspected:hover,
+:root:not([data-theme="liquidglass"]) .pair-head-row.is-inspected-pair,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row.is-inspected-pair:hover {
+  background: color-mix(in srgb, var(--pair-accent, #ffffff) 11%, rgba(255, 255, 255, 0.045));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--pair-accent, #ffffff) 48%, rgba(255, 255, 255, 0.18)),
+    0 0 14px color-mix(in srgb, var(--pair-accent, #ffffff) 12%, transparent);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:hover,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):hover {
+  background: rgba(20, 28, 45, 0.045);
+  box-shadow:
+    inset 0 0 0 1px rgba(20, 28, 45, 0.16),
+    0 2px 8px rgba(20, 28, 45, 0.08);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-inspected,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-inspected:hover,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .pair-head-row.is-inspected-pair,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row.is-inspected-pair:hover {
+  background: rgba(20, 28, 45, 0.065);
+  box-shadow:
+    inset 0 0 0 1px rgba(20, 28, 45, 0.24),
+    0 2px 8px rgba(20, 28, 45, 0.08);
+}
+
+/* Button-matched click flash tones (every colored control flashes its OWN exact color; neutral buttons flash white / dark graphite; Mono stays 100% white) */
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .orbit-btn.orbit-punch {
+  --flash-tone: #2dd4bf;
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .orbit-btn.orbit-smooth,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .solo-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .solo-pill,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .scene-save-btn.armed {
+  --flash-tone: #f5b83d;
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .orbit-btn.orbit-vintage,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .tone-btn.tone-glow,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .tone-btn.tone-hmx,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mini-pill-btn.ab-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .rt-profile-card {
+  --flash-tone: #b18aff;
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .tone-btn.tone-lift {
+  --flash-tone: #93c5fd;
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .danger-active,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .danger-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mute-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .close-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .close-quit-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .dsp-del-btn {
+  --flash-tone: var(--accent-danger);
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .green-active,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .lb-src-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .rm-dot,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .switch-toggle.on,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .update-avail-pill {
+  --flash-tone: var(--accent-ok);
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .preamp-eq-band-tile,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .eq-band-pill {
+  --flash-tone: var(--band-col, var(--btn-flash-color));
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .scene-slot-btn {
+  --flash-tone: var(--scene-col, var(--btn-flash-color));
+}
+
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mixer-pair:not(.is-stereo) .clickable-head,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]) {
+  --flash-tone: var(--pair-accent, var(--btn-flash-color));
+}
+
+/* Light Daylight deep contrast tones for colored button flashes */
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .orbit-btn.orbit-punch { --flash-tone: #0d9488; }
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .orbit-btn.orbit-smooth,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .solo-btn,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .solo-pill { --flash-tone: #d97706; }
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .orbit-btn.orbit-vintage,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .tone-btn.tone-glow,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .tone-btn.tone-hmx,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mini-pill-btn.ab-btn,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .rt-profile-card { --flash-tone: #7c3aed; }
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .tone-btn.tone-lift { --flash-tone: #2563eb; }
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .green-active,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .lb-src-btn,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .switch-toggle.on { --flash-tone: #16a34a; }
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head,
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]) {
+  --flash-tone: #181a20;
+}
+
+@keyframes studio-btn-flash {
+  0% {
+    border-color: var(--flash-tone, var(--btn-flash-color));
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 52%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 38%, transparent),
+      0 0 14px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 30%, transparent);
+  }
+  40% {
+    border-color: color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 80%, transparent);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 24%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 16%, transparent),
+      0 0 16px color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 18%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 6px transparent, 0 0 0 transparent;
+  }
+}
+
+@keyframes studio-btn-wash {
+  0% {
+    opacity: 1;
+    transform: scale(0.75);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+}
+
+@keyframes studio-dot-pop {
+  0%   { transform: scale(0.84); }
+  55%  { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+:root:not([data-theme="liquidglass"]) .action-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .mini-pill-btn.is-clicked:not(.is-pulsing),
+:root:not([data-theme="liquidglass"]) .mon-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .ms-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .link-pill.is-clicked,
+:root:not([data-theme="liquidglass"]) .tone-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .orbit-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .icon-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .compact-chrome-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .telemetry-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher.is-clicked,
+:root:not([data-theme="liquidglass"]) .dock-wave-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .scene-slot-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .scene-save-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .lb-src-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .rt-profile-card.is-clicked,
+:root:not([data-theme="liquidglass"]) .rt-profile-save-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile.is-clicked,
+:root:not([data-theme="liquidglass"]) .eq-band-pill.is-clicked,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile.is-clicked,
+:root:not([data-theme="liquidglass"]) .switch-toggle.is-clicked,
+:root:not([data-theme="liquidglass"]) .hw-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-clicked,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]).is-clicked,
+:root:not([data-theme="liquidglass"]) .am-peak-pill.is-clicked {
+  animation: studio-btn-flash 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Cursor-origin radial color wash (excludes .scene-slot-btn & .switch-toggle whose ::after is a pip/thumb) */
+:root:not([data-theme="liquidglass"]) .action-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .mini-pill-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .mon-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .ms-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .link-pill.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .tone-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .orbit-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .icon-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .compact-chrome-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .telemetry-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .dock-wave-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .nav-item.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .bus-tab.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .seg-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .scene-save-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .lb-src-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .rt-profile-card.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .rt-profile-save-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .preamp-eq-band-tile.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .eq-band-pill.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .theme-opt-tile.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .custom-select-opt.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .tray-menu-item.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .hw-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]).is-clicked::after,
+:root:not([data-theme="liquidglass"]) .am-peak-pill.is-clicked::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 38%, transparent) 0%,
+    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 14%, transparent) 58%,
+    transparent 100%
+  );
+  animation: studio-btn-wash 340ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Routing matrix dots: hover halo + active press + combined spring pop & flash */
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .rm-dot {
+  --flash-tone: var(--btn-flash-color);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .rt-profile-card.active {
+  border-color: #7c3aed;
+  background: color-mix(in srgb, #7c3aed 8%, #ffffff);
+  box-shadow: 0 0 0 1px rgba(124, 58, 237, 0.25);
+}
+
+:root:not([data-theme="liquidglass"]) .rm-dot:hover {
+  border-color: color-mix(in srgb, var(--flash-tone, var(--accent-ok)) 68%, var(--text-secondary));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--flash-tone, var(--accent-ok)) 18%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .rm-dot:active {
+  transform: scale(0.88);
+}
+
+:root:not([data-theme="liquidglass"]) .rm-dot.active {
+  animation: studio-dot-pop 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root:not([data-theme="liquidglass"]) .rm-dot.is-clicked {
+  animation: studio-btn-flash 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root:not([data-theme="liquidglass"]) .rm-dot.active.is-clicked {
+  animation:
+    studio-dot-pop 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    studio-btn-flash 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Open selects, menu hover accent bar, input focus halo, row lifts & keyboard focus */
+:root:not([data-theme="liquidglass"]) .dock-select.select-open,
+:root:not([data-theme="liquidglass"]) .telemetry-btn.select-open,
+:root:not([data-theme="liquidglass"]) button.brand-model.is-switcher.select-open {
+  border-color: color-mix(in srgb, var(--slider-accent) 72%, var(--border-strong));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--slider-accent) 22%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .custom-select-opt:hover:not(.selected) {
+  box-shadow: inset 2px 0 0 var(--slider-accent);
+}
+
+:root:not([data-theme="liquidglass"]) .preset-name-input:hover {
+  border-color: color-mix(in srgb, var(--border-strong) 85%, var(--text-secondary));
+}
+
+:root:not([data-theme="liquidglass"]) .preset-name-input:focus {
+  border-color: var(--slider-accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--slider-accent) 20%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .settings-card-row,
+:root:not([data-theme="liquidglass"]) .theme-wf-item,
+:root:not([data-theme="liquidglass"]) .phys-out-item {
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+:root:not([data-theme="liquidglass"]) .settings-card-row:hover,
+:root:not([data-theme="liquidglass"]) .theme-wf-item:hover,
+:root:not([data-theme="liquidglass"]) .phys-out-item:hover {
+  border-color: color-mix(in srgb, var(--border-strong) 72%, var(--border-subtle));
+}
+
+:root:not([data-theme="liquidglass"]) button:focus-visible,
+:root:not([data-theme="liquidglass"]) input:not([type="range"]):focus-visible,
+:root:not([data-theme="liquidglass"]) .dock-select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--slider-accent) 65%, transparent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-theme="liquidglass"]) .action-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .mini-pill-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .mon-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .ms-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .link-pill:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .tone-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .orbit-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .icon-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .scene-slot-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .scene-save-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .lb-src-btn:active:not(:disabled),
+  :root:not([data-theme="liquidglass"]) .rt-profile-card:active,
+  :root:not([data-theme="liquidglass"]) .preamp-eq-band-tile:active,
+  :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:active,
+  :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):active,
+  :root:not([data-theme="liquidglass"]) .rm-dot:active {
+    transform: none;
+  }
+  :root:not([data-theme="liquidglass"]) .rm-dot.active {
+    animation: none;
+  }
+  .ui-seg-pill {
+    transition: none;
+  }
 }
