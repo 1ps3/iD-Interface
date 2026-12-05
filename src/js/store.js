@@ -58,46 +58,102 @@ class AdmClientStore {
     };
   }
 
+  _notify(subs, ...args) {
+    subs.forEach((fn) => {
+      try {
+        fn(...args);
+      } catch (err) {
+        console.error("[store] subscriber error:", err);
+      }
+    });
+  }
+
+  _clearSlotTimers(slot) {
+    if (!slot) return;
+    if (slot.timer) {
+      clearTimeout(slot.timer);
+      slot.timer = null;
+    }
+    if (slot.settleTimer) {
+      clearTimeout(slot.settleTimer);
+      slot.settleTimer = null;
+    }
+  }
+
   async init() {
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = this._initInner();
+    return this._initPromise;
+  }
+
+  async _initInner() {
+    let seenStatusEvent = false;
+    let seenSnapEvent = false;
+    let seenFnEvent = false;
+    let seenDevEvent = false;
+
     await Promise.all([
       listen("adm-status", (e) => {
+        seenStatusEvent = true;
         const next = Boolean(e.payload);
         const hadState = this.connected || Boolean(this.root);
         this.connected = next;
         if (!next && hadState) {
           this._clearState();
         }
-        this._statusSubs.forEach((fn) => fn(this.connected));
+        this._notify(this._statusSubs, this.connected);
       }),
       listen("state-snapshot", (e) => {
+        seenSnapEvent = true;
         this._loadSnapshot(e.payload);
       }),
       listen("param-changed", (e) => {
         if (this._switchingDevice) return;
         const { path, prop, value } = e.payload;
         if (prop === "value") {
-          const slot = this._lastSent.get(pathKey(path));
-          // Ignore stale in-flight ADM echoes while the user is actively dragging/editing this param
-          if (slot && (slot.timer || performance.now() - slot.lastLocalEditMs < 240)) {
-            return;
+          const k = pathKey(path);
+          const slot = this._lastSent.get(k);
+          if (slot) {
+            const elapsed = performance.now() - slot.lastLocalEditMs;
+            if (slot.timer || slot.inFlight || elapsed < 240) {
+              slot.deferredRemoteVal = value;
+              if (slot.settleTimer) clearTimeout(slot.settleTimer);
+              const waitMs = Math.max(40, 250 - Math.max(0, elapsed));
+              slot.settleTimer = setTimeout(() => {
+                slot.settleTimer = null;
+                if (this._switchingDevice || slot.timer || slot.inFlight) return;
+                if (performance.now() - slot.lastLocalEditMs < 220) return;
+                const deferred = slot.deferredRemoteVal;
+                slot.deferredRemoteVal = undefined;
+                if (deferred !== undefined && this.getVal(path) !== deferred) {
+                  slot.value = deferred;
+                  this._applyLocal(path, "value", deferred);
+                  this._notify(this._paramSubs, path, "value", deferred, false);
+                }
+              }, waitMs);
+              return;
+            }
+            slot.deferredRemoteVal = undefined;
+            slot.value = value;
           }
-          if (slot) slot.value = value;
         }
         this._applyLocal(path, prop, value);
-        this._paramSubs.forEach((fn) => fn(path, prop, value, false));
+        this._notify(this._paramSubs, path, prop, value, false);
       }),
       listen("meter-frame", (e) => {
         if (this._switchingDevice) return;
         this.meters = e.payload;
-        this._meterSubs.forEach((fn) => fn(this.meters));
+        this._notify(this._meterSubs, this.meters);
       }),
       listen("custom-fn-mode", (e) => {
+        seenFnEvent = true;
         this.customFnMode = e.payload || "none";
-        this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
+        this._notify(this._fnModeSubs, this.customFnMode);
       }),
       listen("device-list", (e) => {
+        seenDevEvent = true;
         this.devices = Array.isArray(e.payload) ? e.payload : [];
-        this._deviceSubs.forEach((fn) => fn(this.devices));
+        this._notify(this._deviceSubs, this.devices);
       }),
     ]);
 
@@ -108,8 +164,10 @@ class AdmClientStore {
       invoke("get_ui_prefs").catch(() => ({})),
       invoke("list_devices").catch(() => []),
     ]);
-    this.devices = Array.isArray(devices) ? devices : [];
-    this._deviceSubs.forEach((fn) => fn(this.devices));
+    if (!seenDevEvent) {
+      this.devices = Array.isArray(devices) ? devices : [];
+      this._notify(this._deviceSubs, this.devices);
+    }
 
     const loadedPrefs = uiPrefs && typeof uiPrefs === "object" && !Array.isArray(uiPrefs) ? { ...uiPrefs } : {};
     // Merge any prefs saved before the persisted prefs finished loading (never wipe theme/scenes/deviceData)
@@ -126,16 +184,20 @@ class AdmClientStore {
     this._prefsLoaded = true;
     this._pendingPrefs = {};
     if (Object.keys(pending).length) {
-      invoke("save_ui_prefs", { prefs: this.uiPrefs }).catch(() => {});
+      invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } }).catch(() => {});
     }
-    this._prefsSubs.forEach((fn) => fn(this.uiPrefs));
-    this.customFnMode = customFn || "none";
-    this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
-    this.connected = Boolean(status);
-    this._statusSubs.forEach((fn) => fn(this.connected));
-    if (snap) {
+    this._notify(this._prefsSubs, this.uiPrefs);
+    if (!seenFnEvent) {
+      this.customFnMode = customFn || "none";
+      this._notify(this._fnModeSubs, this.customFnMode);
+    }
+    if (!seenStatusEvent) {
+      this.connected = Boolean(status);
+      this._notify(this._statusSubs, this.connected);
+    }
+    if (snap && !seenSnapEvent) {
       this._loadSnapshot(snap);
-    } else {
+    } else if (!this.root) {
       // Safety net: if backend finished connecting right as WebView mounted, pull snapshot once
       setTimeout(async () => {
         if (this.root) return;
@@ -144,8 +206,8 @@ class AdmClientStore {
           invoke("get_full_state").catch(() => null),
         ]);
         if (lateSnap && !this.root) {
-          this.connected = Boolean(lateStatus || true);
-          this._statusSubs.forEach((fn) => fn(this.connected));
+          this.connected = Boolean(lateStatus);
+          this._notify(this._statusSubs, this.connected);
           this._loadSnapshot(lateSnap);
         }
       }, 900);
@@ -177,10 +239,11 @@ class AdmClientStore {
     }, 4000);
     try {
       await this.flushPendingParams();
-      this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
+      this._lastSent.forEach((s) => this._clearSlotTimers(s));
       this._lastSent.clear();
       this.activeMixBus = 0;
-      this._mixBusSubs.forEach((fn) => fn(0));
+      this.uiPrefs.mixerBus = 0;
+      this._notify(this._mixBusSubs, 0);
       await invoke("select_device", { deviceId });
     } catch {
       this._switchingDevice = false;
@@ -218,29 +281,49 @@ class AdmClientStore {
   }
 
   saveUiPref(key, value) {
-    if (this.uiPrefs[key] === value) return Promise.resolve();
-    this.uiPrefs[key] = value;
+    const isPrimitive = value === null || typeof value !== "object";
+    if (isPrimitive && this.uiPrefs[key] === value) return Promise.resolve();
+    const stored = isPrimitive ? value : Array.isArray(value) ? [...value] : { ...value };
+    this.uiPrefs[key] = stored;
     if (!this._prefsLoaded) {
-      // Defer until persisted prefs load, otherwise this partial object would overwrite them all
-      this._pendingPrefs[key] = value;
+      this._pendingPrefs[key] = stored;
       return Promise.resolve();
     }
-    return invoke("save_ui_prefs", { prefs: this.uiPrefs }).catch(() => {});
+    this._notify(this._prefsSubs, this.uiPrefs);
+    if (this._prefsSaveTimer) clearTimeout(this._prefsSaveTimer);
+    return new Promise((resolve) => {
+      this._prefsSaveTimer = setTimeout(() => {
+        this._prefsSaveTimer = null;
+        invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } })
+          .catch(() => {})
+          .finally(resolve);
+      }, 60);
+    });
   }
 
   async flushPendingParams() {
+    if (this._prefsSaveTimer) {
+      clearTimeout(this._prefsSaveTimer);
+      this._prefsSaveTimer = null;
+      await invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } }).catch(() => {});
+    }
     const sends = [];
     this._lastSent.forEach((slot) => {
       if (slot.timer) {
         clearTimeout(slot.timer);
         slot.timer = null;
-        if (slot.pendingVal !== undefined && slot.pendingVal !== slot.value) {
-          const valToSend = slot.pendingVal;
-          const pToSend = slot.pendingPath;
-          slot.value = valToSend;
-          slot.ts = performance.now();
-          sends.push(invoke("set_param", { path: pToSend, value: valToSend }).catch(() => {}));
-        }
+      }
+      if (slot.pendingVal !== undefined && slot.pendingVal !== slot.value) {
+        const valToSend = slot.pendingVal;
+        const pToSend = slot.pendingPath;
+        slot.pendingVal = undefined;
+        slot.value = valToSend;
+        slot.ts = performance.now();
+        sends.push(
+          invoke("set_param", { path: pToSend, value: valToSend }).catch(() => {
+            slot.value = undefined;
+          })
+        );
       }
     });
     if (sends.length) await Promise.all(sends);
@@ -282,34 +365,40 @@ class AdmClientStore {
     this._switchingDevice = false;
     clearTimeout(this._switchTimer);
     this._switchTimer = null;
-    this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
+    this._lastSent.forEach((s) => this._clearSlotTimers(s));
     this._lastSent.clear();
     this.meters = this._silentMeters();
     this.root = null;
     this.devicePath = null;
     this.paths = {};
     this.vmMap.clear();
-    this._meterSubs.forEach((fn) => fn(this.meters));
-    this._snapshotSubs.forEach((fn) => fn(this));
+    this._notify(this._meterSubs, this.meters);
+    this._notify(this._snapshotSubs, this);
   }
 
   _loadSnapshot(snap) {
     if (!snap || !snap.root || !snap.devicePath) return;
+    const prevDevId = this.root ? this.getDeviceId() : null;
+    const wasSwitching = this._switchingDevice;
     this._switchingDevice = false;
     clearTimeout(this._switchTimer);
     this._switchTimer = null;
-    this._lastSent.forEach((s) => s.timer && clearTimeout(s.timer));
+    this._lastSent.forEach((s) => this._clearSlotTimers(s));
     this._lastSent.clear();
-    this.meters = this._silentMeters();
     this.root = snap.root;
     this.devicePath = snap.devicePath;
     this._indexVMs();
     this._resolveKnownPaths();
-    this._meterSubs.forEach((fn) => fn(this.meters));
-    this._snapshotSubs.forEach((fn) => fn(this));
+    const nextDevId = this.getDeviceId();
+    if (!prevDevId || wasSwitching || prevDevId !== nextDevId) {
+      this.meters = this._silentMeters();
+      this._notify(this._meterSubs, this.meters);
+    }
+    this._notify(this._snapshotSubs, this);
   }
 
   _applyLocal(path, prop, value) {
+    if (prop === "__proto__" || prop === "constructor" || prop === "prototype") return;
     const node = this.getNode(path);
     if (node && node.props) {
       node.props[prop] = value;
@@ -317,10 +406,12 @@ class AdmClientStore {
   }
 
   getNode(path) {
-    if (!this.root || !path) return null;
+    if (!this.root || !Array.isArray(path)) return null;
     let cur = this.root;
     for (const idx of path) {
-      if (!cur.children || idx < 0 || idx >= cur.children.length) return null;
+      if (!Array.isArray(cur.children) || !Number.isInteger(idx) || idx < 0 || idx >= cur.children.length) {
+        return null;
+      }
       cur = cur.children[idx];
     }
     return cur;
@@ -498,7 +589,7 @@ class AdmClientStore {
   // Dynamically inspects the live Audient ValueTree to support iD1, iD2, iD2+, iD4, iD14, iD24, iD44, etc.
   getDeviceTopology() {
     const fullName = this.getDeviceName();
-    const shortName = fullName.replace(/\s+MK\d+$/i, "").trim() || "iD2";
+    const shortName = fullName.replace(/^Audient\s+/i, "").replace(/\s+MK(?:\d+|[IVX]+)$/i, "").trim() || "iD2";
 
     const inputChannels = [];
     let analogCount = 0;
@@ -512,8 +603,13 @@ class AdmClientStore {
           if (c.tag === "Channel") {
             const chPath = [...this.paths.inputs, idx];
             const chIdx = typeof c.props?.index === "number" ? c.props.index : chEntries.length;
-            const hasPreamp = Boolean(this.findParamPath(chPath, "G") || this.findParamPath(chPath, "48V"));
-            chEntries.push({ chIdx, hasPreamp, name: c.props?.name || "" });
+            const rawName = String(c.props?.name || "");
+            const hasPreamp = Boolean(
+              this.findParamPath(chPath, "G") ||
+                this.findParamPath(chPath, "48V") ||
+                (!this.paths.digitalInputs && !/dig|adat|spdif/i.test(rawName))
+            );
+            chEntries.push({ chIdx, hasPreamp, name: rawName });
           }
         });
         chEntries.sort((a, b) => a.chIdx - b.chIdx);
@@ -553,11 +649,14 @@ class AdmClientStore {
       }
     }
 
+    const analogChs = inputChannels.filter((c) => c.isAnalog);
+    const digitalChs = inputChannels.filter((c) => !c.isAnalog);
     const analogPairs = Math.ceil(analogCount / 2);
     const digitalPairs = Math.ceil(digitalCount / 2);
     const pairs = [];
     let totalMixPairs = analogPairs + digitalPairs + 4; // default: analog + dig + 3 host + 1 reverb
     let bus0Pairs = null;
+    let hasReverbEngine = false;
 
     if (this.paths.mixer) {
       const bus0Node = this.getNode([...this.paths.mixer, 0]);
@@ -565,6 +664,8 @@ class AdmClientStore {
         bus0Pairs = bus0Node.children.filter((c) => c.tag === "Pair");
         if (bus0Pairs.length > 0) totalMixPairs = bus0Pairs.length;
       }
+      const bus3Path = [...this.paths.mixer, 3];
+      hasReverbEngine = Boolean(this.findParamPath(bus3Path, "Decay"));
     }
 
     let reverbPairIdx = -1;
@@ -576,12 +677,14 @@ class AdmClientStore {
     for (let pIdx = 0; pIdx < totalMixPairs; pIdx++) {
       const pairNode = bus0Pairs?.[pIdx];
       const ch0Name = pairNode?.children?.find((c) => c.tag === "Channel")?.props?.name || "";
-      const looksReverb = /reverb|fx/i.test(ch0Name) || (pIdx === totalMixPairs - 1 && totalMixPairs > analogPairs + digitalPairs + 1);
+      const looksReverb = bus0Pairs
+        ? /reverb|fx/i.test(ch0Name) || (hasReverbEngine && pIdx === totalMixPairs - 1 && !ch0Name)
+        : pIdx === totalMixPairs - 1 && totalMixPairs > analogPairs + digitalPairs + 1;
 
       if (pIdx < analogPairs) {
-        const i0 = inputChannels[anaCursor]?.index ?? anaCursor;
+        const i0 = analogChs[anaCursor]?.index ?? anaCursor;
         const hasSecond = anaCursor + 1 < analogCount;
-        const i1 = hasSecond ? (inputChannels[anaCursor + 1]?.index ?? null) : null;
+        const i1 = hasSecond ? (analogChs[anaCursor + 1]?.index ?? null) : null;
         const nums = hasSecond ? [chNumCursor, chNumCursor + 1] : [chNumCursor, null];
         chNumCursor += hasSecond ? 2 : 1;
         pairs.push({
@@ -599,9 +702,9 @@ class AdmClientStore {
         });
         anaCursor += 2;
       } else if (pIdx < analogPairs + digitalPairs) {
-        const i0 = inputChannels[analogCount + digCursor]?.index ?? (analogCount + digCursor);
+        const i0 = digitalChs[digCursor]?.index ?? (analogCount + digCursor);
         const hasSecond = digCursor + 1 < digitalCount;
-        const i1 = hasSecond ? (inputChannels[analogCount + digCursor + 1]?.index ?? null) : null;
+        const i1 = hasSecond ? (digitalChs[digCursor + 1]?.index ?? null) : null;
         const nums = hasSecond ? [chNumCursor, chNumCursor + 1] : [chNumCursor, null];
         chNumCursor += hasSecond ? 2 : 1;
         pairs.push({
@@ -670,51 +773,95 @@ class AdmClientStore {
     };
   }
 
-  async setParam(path, value, opts = null) {
+  _coerceParamValue(path, raw) {
+    if (raw === undefined) return undefined;
+    if (typeof raw === "number" && !Number.isFinite(raw)) return undefined;
+    const prev = this.getVal(path);
+    const vm = this.getVm(path);
+    if (vm?.valType === "int") {
+      const n = typeof raw === "boolean" ? (raw ? 1 : 0) : Number(raw);
+      return Number.isFinite(n) ? Math.round(n) : undefined;
+    }
+    if (vm?.valType === "float" || vm?.valType === "double" || typeof prev === "number") {
+      if (typeof raw === "boolean") return raw ? 1 : 0;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return undefined;
+      return Number.isInteger(prev) && vm?.options ? Math.round(n) : n;
+    }
+    return raw;
+  }
+
+  _pumpSlot(slot) {
+    if (slot.inFlight || slot.timer) return;
+    if (slot.pendingVal === undefined || slot.pendingVal === slot.value) {
+      slot.pendingVal = undefined;
+      return;
+    }
+    const elapsed = performance.now() - slot.ts;
+    if (elapsed < 16) {
+      slot.timer = setTimeout(() => {
+        slot.timer = null;
+        this._pumpSlot(slot);
+      }, Math.max(4, 16 - elapsed));
+      return;
+    }
+    const valToSend = slot.pendingVal;
+    const pToSend = slot.pendingPath;
+    slot.pendingVal = undefined;
+    slot.value = valToSend;
+    slot.ts = performance.now();
+    slot.inFlight = true;
+    invoke("set_param", { path: pToSend, value: valToSend })
+      .catch(() => {
+        if (slot.value === valToSend) slot.value = undefined;
+      })
+      .finally(() => {
+        slot.inFlight = false;
+        if (slot.pendingVal !== undefined) {
+          this._pumpSlot(slot);
+        }
+      });
+  }
+
+  async setParam(path, rawValue, opts = null) {
     if (!path || this._switchingDevice) return;
+    const value = this._coerceParamValue(path, rawValue);
+    if (value === undefined) return;
     const k = pathKey(path);
     const prevLocal = this.getVal(path);
     this._applyLocal(path, "value", value);
     if (prevLocal !== value && !(opts && opts.silent)) {
-      this._paramSubs.forEach((fn) => fn(path, "value", value, true));
+      this._notify(this._paramSubs, path, "value", value, true);
     }
 
-    // Deduplicate & coalesce rapid IPC calls per path (~16ms / 60Hz) so dragging never floods ADM
+    // Deduplicate, coalesce (~16ms / 60Hz), and serialize IPC calls per path so out-of-order
+    // async tasks never overwrite the final slider drag position.
     const now = performance.now();
     let slot = this._lastSent.get(k);
     if (!slot) {
-      slot = { value: undefined, ts: 0, lastLocalEditMs: 0, timer: null, pendingVal: undefined, pendingPath: path };
+      slot = {
+        value: undefined,
+        ts: 0,
+        lastLocalEditMs: 0,
+        timer: null,
+        settleTimer: null,
+        deferredRemoteVal: undefined,
+        inFlight: false,
+        pendingVal: undefined,
+        pendingPath: path,
+      };
       this._lastSent.set(k, slot);
     }
     slot.lastLocalEditMs = now;
+    slot.deferredRemoteVal = undefined;
 
-    if (slot.value === value && !slot.timer) {
-      return;
-    }
-
-    const elapsed = now - slot.ts;
-    if (elapsed >= 16 && !slot.timer) {
-      slot.value = value;
-      slot.ts = now;
-      await invoke("set_param", { path, value }).catch(() => {});
+    if (slot.value === value && slot.pendingVal === undefined && !slot.timer && !slot.inFlight) {
       return;
     }
 
     slot.pendingVal = value;
     slot.pendingPath = path;
-    if (!slot.timer) {
-      const wait = Math.max(4, 16 - elapsed);
-      slot.timer = setTimeout(() => {
-        slot.timer = null;
-        if (slot.pendingVal !== undefined && slot.pendingVal !== slot.value) {
-          const valToSend = slot.pendingVal;
-          const pToSend = slot.pendingPath;
-          slot.value = valToSend;
-          slot.ts = performance.now();
-          invoke("set_param", { path: pToSend, value: valToSend }).catch(() => {});
-        }
-      }, wait);
-    }
+    this._pumpSlot(slot);
   }
 
   async toggleParam(path) {

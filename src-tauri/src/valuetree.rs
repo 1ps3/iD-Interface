@@ -6,7 +6,7 @@ pub const METER_FULL_SCALE: f64 = 65535.0;
 
 pub const FRAME_MAGIC: [u8; 4] = [0x08, 0x27, 0x00, 0x00];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JuceVar {
     Void,
     Int(i32),
@@ -41,9 +41,10 @@ impl JuceVar {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            JuceVar::Double(v) => Some(*v),
+            JuceVar::Double(v) if v.is_finite() => Some(*v),
             JuceVar::Int(v) => Some(*v as f64),
             JuceVar::Int64(v) => Some(*v as f64),
+            JuceVar::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             _ => None,
         }
     }
@@ -52,7 +53,8 @@ impl JuceVar {
         match self {
             JuceVar::Int(v) => Some(*v as i64),
             JuceVar::Int64(v) => Some(*v),
-            JuceVar::Double(v) => Some(*v as i64),
+            JuceVar::Bool(b) => Some(if *b { 1 } else { 0 }),
+            JuceVar::Double(v) if v.is_finite() => Some(*v as i64),
             _ => None,
         }
     }
@@ -77,13 +79,13 @@ impl JuceVar {
             Some(JuceVar::String(_)) => {
                 return val
                     .as_str()
-                    .map(|s| JuceVar::String(s.to_string()))
+                    .map(|s| JuceVar::String(s.replace('\0', "")))
                     .ok_or_else(|| "Expected string value".to_string())
             }
             Some(JuceVar::Int64(_)) => {
                 return val
                     .as_i64()
-                    .or_else(|| val.as_f64().map(|f| f.round() as i64))
+                    .or_else(|| val.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
                     .map(JuceVar::Int64)
                     .ok_or_else(|| "Expected integer value".to_string())
             }
@@ -93,10 +95,11 @@ impl JuceVar {
         match vm_val_type {
             Some("int") => return json_to_int(val).map(JuceVar::Int),
             Some("float") | Some("double") => return json_to_f64(val).map(JuceVar::Double),
+            Some("bool") | Some("boolean") => return json_to_bool(val).map(JuceVar::Bool),
             Some(s) if s.contains("String") => {
                 return val
                     .as_str()
-                    .map(|st| JuceVar::String(st.to_string()))
+                    .map(|st| JuceVar::String(st.replace('\0', "")))
                     .ok_or_else(|| "Expected string value".to_string())
             }
             _ => {}
@@ -107,14 +110,14 @@ impl JuceVar {
             serde_json::Value::Bool(b) => Ok(JuceVar::Int(if *b { 1 } else { 0 })),
             serde_json::Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    Ok(JuceVar::Int(i as i32))
-                } else if let Some(f) = n.as_f64() {
+                    Ok(i32::try_from(i).map(JuceVar::Int).unwrap_or(JuceVar::Int64(i)))
+                } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
                     Ok(JuceVar::Double(f))
                 } else {
                     Err("Unsupported numeric value".to_string())
                 }
             }
-            serde_json::Value::String(s) => Ok(JuceVar::String(s.clone())),
+            serde_json::Value::String(s) => Ok(JuceVar::String(s.replace('\0', ""))),
             serde_json::Value::Null => Ok(JuceVar::Void),
             _ => Err("Unsupported JSON value type".to_string()),
         }
@@ -125,21 +128,21 @@ fn json_to_int(val: &serde_json::Value) -> Result<i32, String> {
     if let Some(b) = val.as_bool() {
         Ok(if b { 1 } else { 0 })
     } else if let Some(i) = val.as_i64() {
-        Ok(i as i32)
-    } else if let Some(f) = val.as_f64() {
-        Ok(f.round() as i32)
+        i32::try_from(i).map_err(|_| format!("Int out of range: {i}"))
+    } else if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
+        Ok(f.clamp(i32::MIN as f64, i32::MAX as f64).round() as i32)
     } else {
         Err(format!("Expected int value, got {val}"))
     }
 }
 
 fn json_to_f64(val: &serde_json::Value) -> Result<f64, String> {
-    if let Some(f) = val.as_f64() {
+    if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
         Ok(f)
     } else if let Some(i) = val.as_i64() {
         Ok(i as f64)
     } else {
-        Err(format!("Expected float value, got {val}"))
+        Err(format!("Expected finite float value, got {val}"))
     }
 }
 
@@ -153,7 +156,7 @@ fn json_to_bool(val: &serde_json::Value) -> Result<bool, String> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValueTreeNode {
     pub tag: String,
     pub props: BTreeMap<String, JuceVar>,
@@ -315,54 +318,62 @@ impl<'a> BinReader<'a> {
 
     fn read_compressed_int(&mut self) -> Option<usize> {
         let n = self.read_u8()? as usize;
-        if n > 4 || self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n)?;
+        if n > 4 || end > self.data.len() {
             return None;
         }
         let mut val: usize = 0;
         for i in 0..n {
             val |= (self.data[self.pos + i] as usize) << (8 * i);
         }
-        self.pos += n;
+        self.pos = end;
         Some(val)
     }
 
-    fn read_var(&mut self) -> Option<JuceVar> {
+    fn read_var(&mut self, depth: usize) -> Option<JuceVar> {
+        if depth > 16 {
+            return None;
+        }
         let len = self.read_compressed_int()?;
         if len == 0 {
             return Some(JuceVar::Void);
         }
-        if self.pos + len > self.data.len() {
+        let end = self.pos.checked_add(len)?;
+        if end > self.data.len() {
             return None;
         }
-        let end = self.pos + len;
-        let tag = self.read_u8()?;
+        let mut sub = BinReader::new(&self.data[self.pos..end], 0);
+        let tag = sub.read_u8()?;
         let val = match tag {
             1 => {
-                let bytes: [u8; 4] = self.data.get(self.pos..self.pos + 4)?.try_into().ok()?;
+                let bytes: [u8; 4] = sub.data.get(sub.pos..sub.pos + 4)?.try_into().ok()?;
                 JuceVar::Int(i32::from_le_bytes(bytes))
             }
             2 => JuceVar::Bool(true),
             3 => JuceVar::Bool(false),
             4 => {
-                let bytes: [u8; 8] = self.data.get(self.pos..self.pos + 8)?.try_into().ok()?;
+                let bytes: [u8; 8] = sub.data.get(sub.pos..sub.pos + 8)?.try_into().ok()?;
                 JuceVar::Double(f64::from_le_bytes(bytes))
             }
-            5 => JuceVar::String(self.read_cstring()?),
+            5 => JuceVar::String(sub.read_cstring()?),
             6 => {
-                let bytes: [u8; 8] = self.data.get(self.pos..self.pos + 8)?.try_into().ok()?;
+                let bytes: [u8; 8] = sub.data.get(sub.pos..sub.pos + 8)?.try_into().ok()?;
                 JuceVar::Int64(i64::from_le_bytes(bytes))
             }
             7 => {
-                let cnt = self.read_compressed_int()?;
+                let cnt = sub.read_compressed_int()?;
+                if cnt > 65_536 {
+                    return None;
+                }
                 let mut items = Vec::with_capacity(cnt.min(256));
                 for _ in 0..cnt {
-                    items.push(self.read_var()?);
+                    items.push(sub.read_var(depth + 1)?);
                 }
                 JuceVar::Array(items)
             }
-            8 => JuceVar::Binary(self.data[self.pos..end].to_vec()),
+            8 => JuceVar::Binary(sub.data[sub.pos..].to_vec()),
             9 => JuceVar::Undefined,
-            _ => JuceVar::Binary(self.data[self.pos..end].to_vec()),
+            _ => JuceVar::Binary(sub.data[sub.pos..].to_vec()),
         };
         self.pos = end;
         Some(val)
@@ -380,22 +391,29 @@ impl<'a> BinReader<'a> {
         Some(path)
     }
 
-    fn read_valuetree(&mut self, depth: usize) -> Option<ValueTreeNode> {
-        if depth > 32 {
+    fn read_valuetree(&mut self, depth: usize, node_budget: &mut usize) -> Option<ValueTreeNode> {
+        if depth > 32 || *node_budget == 0 {
             return None;
         }
+        *node_budget -= 1;
         let tag = self.read_cstring()?;
         let num_props = self.read_compressed_int()?;
+        if num_props > 1024 {
+            return None;
+        }
         let mut props = BTreeMap::new();
         for _ in 0..num_props {
             let k = self.read_cstring()?;
-            let v = self.read_var()?;
+            let v = self.read_var(0)?;
             props.insert(k, v);
         }
         let num_children = self.read_compressed_int()?;
+        if num_children > 4096 {
+            return None;
+        }
         let mut children = Vec::with_capacity(num_children.min(256));
         for _ in 0..num_children {
-            children.push(self.read_valuetree(depth + 1)?);
+            children.push(self.read_valuetree(depth + 1, node_budget)?);
         }
         Some(ValueTreeNode {
             tag,
@@ -443,15 +461,16 @@ fn write_var(out: &mut Vec<u8>, var: &JuceVar) {
             out.push(3);
         }
         JuceVar::Double(v) => {
+            let safe = if v.is_finite() { *v } else { 0.0 };
             write_compressed_int(out, 9);
             out.push(4);
-            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&safe.to_le_bytes());
         }
         JuceVar::String(s) => {
-            let bytes = s.as_bytes();
-            write_compressed_int(out, 1 + bytes.len() + 1);
+            let clean: Vec<u8> = s.as_bytes().iter().copied().filter(|&b| b != 0).collect();
+            write_compressed_int(out, 1 + clean.len() + 1);
             out.push(5);
-            out.extend_from_slice(bytes);
+            out.extend_from_slice(&clean);
             out.push(0);
         }
         JuceVar::Int64(v) => {
@@ -483,20 +502,20 @@ fn write_var(out: &mut Vec<u8>, var: &JuceVar) {
 
 // --- ADM Frame Framing & Diffs ---
 
-/// Extract complete ADM TCP frames (`08 27 00 00 <len_le_u32> ...`) from a rolling byte buffer.
+/// Extract complete ADM TCP frames (`08 27 00 00 <len_le_u32> <inner_be_u32> 00 00 27 08 ...`)
+/// from a rolling byte buffer, skipping false magic matches without stalling.
 pub fn extract_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut pos = 0usize;
 
-    while pos + 8 <= buf.len() {
+    while pos + 4 <= buf.len() {
         let Some(rel) = buf[pos..].windows(4).position(|w| w == FRAME_MAGIC) else {
-            // Keep trailing 3 bytes in case magic is split across reads
             let keep = buf.len().saturating_sub(3);
             pos = keep;
             break;
         };
         let start = pos + rel;
-        if start + 8 > buf.len() {
+        if start + 16 > buf.len() {
             pos = start;
             break;
         }
@@ -506,24 +525,41 @@ pub fn extract_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
             buf[start + 6],
             buf[start + 7],
         ]) as usize;
+        let inner_be = u32::from_be_bytes([
+            buf[start + 8],
+            buf[start + 9],
+            buf[start + 10],
+            buf[start + 11],
+        ]) as usize;
+        let rev_magic_ok = buf[start + 12..start + 16] == [0x00, 0x00, 0x27, 0x08];
 
-        // Sanity guard against corrupted length
-        if plen > 16 * 1024 * 1024 {
+        // Validate full 16-byte dual-magic ADM header so false 4-byte magic never wedges the stream
+        if plen < 8 || plen > 16 * 1024 * 1024 || inner_be != plen - 8 || !rev_magic_ok {
             pos = start + 4;
             continue;
         }
 
-        let total = 8 + plen;
-        if start + total > buf.len() {
+        let Some(total) = 8usize.checked_add(plen) else {
+            pos = start + 4;
+            continue;
+        };
+        let Some(frame_end) = start.checked_add(total) else {
+            pos = start + 4;
+            continue;
+        };
+        if frame_end > buf.len() {
             pos = start;
             break;
         }
-        frames.push(buf[start..start + total].to_vec());
-        pos = start + total;
+        frames.push(buf[start..frame_end].to_vec());
+        pos = frame_end;
     }
 
     if pos > 0 {
         buf.drain(..pos);
+    }
+    if buf.capacity() > 1_048_576 && buf.len() < 65_536 {
+        buf.shrink_to(262_144);
     }
     frames
 }
@@ -533,8 +569,14 @@ pub fn parse_full_sync_frame(frame: &[u8]) -> Option<ValueTreeNode> {
     if frame.len() < 46 || frame[16] != 0x68 {
         return None;
     }
-    let mut reader = BinReader::new(frame, 42);
-    reader.read_valuetree(0)
+    let payload_len = u32::from_be_bytes([frame[38], frame[39], frame[40], frame[41]]) as usize;
+    let end = 42usize.checked_add(payload_len)?;
+    if end > frame.len() {
+        return None;
+    }
+    let mut reader = BinReader::new(&frame[..end], 42);
+    let mut budget = 65_536usize;
+    reader.read_valuetree(0, &mut budget)
 }
 
 #[derive(Debug, Clone)]
@@ -569,29 +611,35 @@ pub enum SyncChange {
 /// ADM packs multiple sequential ValueTreeSynchroniser operations back-to-back
 /// inside a single `0x69` frame (for example, ~350 `editable` updates when changing sample rate).
 pub fn parse_diff_frame(frame: &[u8]) -> Vec<SyncChange> {
-    let mut changes = Vec::new();
     if frame.len() < 44 || frame[16] != 0x69 {
-        return changes;
+        return Vec::new();
     }
     let payload_len = u32::from_be_bytes([frame[38], frame[39], frame[40], frame[41]]) as usize;
-    let end = (42 + payload_len).min(frame.len());
+    let Some(end) = 42usize.checked_add(payload_len) else {
+        return Vec::new();
+    };
+    if end > frame.len() {
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
     let mut reader = BinReader::new(&frame[..end], 42);
+    let mut budget = 65_536usize;
     while reader.pos < end {
         let Some(opcode) = reader.read_u8() else {
-            break;
+            return Vec::new();
         };
         let parsed = match opcode {
             1 => (|| {
                 let path = reader.read_path()?;
                 let prop = reader.read_cstring()?;
-                let value = reader.read_var()?;
+                let value = reader.read_var(0)?;
                 Some(SyncChange::PropertyChanged { path, prop, value })
             })(),
-            2 => reader.read_valuetree(0).map(SyncChange::FullSync),
+            2 => reader.read_valuetree(0, &mut budget).map(SyncChange::FullSync),
             3 => (|| {
                 let parent_path = reader.read_path()?;
                 let index = reader.read_compressed_int()?;
-                let child = reader.read_valuetree(0)?;
+                let child = reader.read_valuetree(0, &mut budget)?;
                 Some(SyncChange::ChildAdded {
                     parent_path,
                     index,
@@ -622,7 +670,8 @@ pub fn parse_diff_frame(frame: &[u8]) -> Vec<SyncChange> {
         };
         match parsed {
             Some(change) => changes.push(change),
-            None => break,
+            // Discard corrupted/truncated multi-op frames atomically rather than applying half a structural diff
+            None => return Vec::new(),
         }
     }
     changes
@@ -685,7 +734,11 @@ pub fn encode_property_change(path: &[usize], prop: &str, value: &JuceVar, seq: 
     for &idx in path {
         write_compressed_int(&mut diff, idx);
     }
-    diff.extend_from_slice(prop.as_bytes());
+    for &b in prop.as_bytes() {
+        if b != 0 {
+            diff.push(b);
+        }
+    }
     diff.push(0);
     write_var(&mut diff, value);
 
@@ -740,35 +793,32 @@ pub fn parse_meter_packet(buf: &[u8]) -> Option<MeterFrame> {
     let mut blocks: Vec<Vec<u32>> = Vec::with_capacity(n_blocks);
 
     for _ in 0..n_blocks {
-        if pos + 4 > buf.len() {
+        let hdr_end = pos.checked_add(4)?;
+        if hdr_end > buf.len() {
             return None;
         }
-        let blen = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
-        pos += 4;
-        if pos + blen > buf.len() || blen < 5 {
+        let blen = u32::from_be_bytes(buf[pos..hdr_end].try_into().ok()?) as usize;
+        pos = hdr_end;
+        let blk_end = pos.checked_add(blen)?;
+        if blen == 0 || blk_end > buf.len() {
             return None;
         }
-        let b = &buf[pos..pos + blen];
-        pos += blen;
+        let b = &buf[pos..blk_end];
+        pos = blk_end;
 
-        if b[2] != 0x07 {
-            blocks.push(Vec::new());
-            continue;
-        }
-
-        let cnt = b[4] as usize;
-        let mut vals = Vec::with_capacity(cnt);
-        let mut vp = 5usize;
-        for _ in 0..cnt {
-            if vp + 7 > b.len() {
-                break;
-            }
-            if b[vp..vp + 3] == [0x01, 0x05, 0x01] {
-                let v = u32::from_le_bytes(b[vp + 3..vp + 7].try_into().ok()?);
-                vals.push(v);
-            }
-            vp += 7;
-        }
+        let mut reader = BinReader::new(b, 0);
+        let vals = match reader.read_var(0)? {
+            JuceVar::Array(items) => items
+                .into_iter()
+                .filter_map(|item| match item {
+                    JuceVar::Int(i) => Some(i.max(0) as u32),
+                    JuceVar::Int64(i) => Some(i.max(0).min(u32::MAX as i64) as u32),
+                    JuceVar::Double(f) if f.is_finite() => Some(f.max(0.0).round() as u32),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         blocks.push(vals);
     }
 
@@ -894,5 +944,102 @@ mod tests {
             SyncChange::PropertyChanged { path, prop, value: JuceVar::Double(v) }
             if path == &vec![0, 1, 3, 2, 1, 16, 2, 2] && prop == "value" && (*v - 3.5).abs() < 1e-9
         ));
+    }
+
+    #[test]
+    fn extract_frames_skips_false_magic_and_handles_split_chunks() {
+        let real = encode_property_change(&[0, 1], "value", &JuceVar::Int(7), 9);
+        let mut stream = Vec::new();
+        // Leading garbage + false magic with huge plen (15MB) but mismatched inner_be/rev_magic
+        stream.extend_from_slice(&[0xAA, 0xBB]);
+        stream.extend_from_slice(&FRAME_MAGIC);
+        stream.extend_from_slice(&(15_000_000u32).to_le_bytes());
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44]);
+        // Append first half of real frame
+        let split_at = 10;
+        stream.extend_from_slice(&real[..split_at]);
+
+        let first = extract_frames(&mut stream);
+        assert!(first.is_empty());
+        // Append remainder of real frame
+        stream.extend_from_slice(&real[split_at..]);
+        let second = extract_frames(&mut stream);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0], real);
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn read_var_rejects_deep_array_recursion_and_bounded_overread() {
+        // Build nested JuceVar::Array of depth 24 -> must fail cleanly without stack overflow
+        let mut cur = JuceVar::Int(1);
+        for _ in 0..24 {
+            cur = JuceVar::Array(vec![cur]);
+        }
+        let mut buf = Vec::new();
+        write_var(&mut buf, &cur);
+        let mut r = BinReader::new(&buf, 0);
+        assert!(r.read_var(0).is_none());
+
+        // Malformed var claiming len=2 with tag=1 (Int needs 1+4=5 bytes) followed by trailing data
+        let malformed = [0x01, 0x02, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut r2 = BinReader::new(&malformed, 0);
+        assert!(r2.read_var(0).is_none());
+
+        // Non-finite Double is filtered out by as_f64()
+        assert!(JuceVar::Double(f64::NAN).as_f64().is_none());
+        assert!(JuceVar::Double(f64::INFINITY).as_f64().is_none());
+        assert_eq!(JuceVar::Bool(true).as_i64(), Some(1));
+    }
+
+    #[test]
+    fn parse_meter_packet_accepts_empty_groups_and_clamps_negative_ints() {
+        let mut pkt = vec![0u8; 34];
+        pkt[..6].copy_from_slice(&[0x6b, 0x00, 0x00, 0x00, 0x01, 0x6b]);
+        pkt.extend_from_slice(&(7u32).to_be_bytes());
+
+        let groups: Vec<JuceVar> = vec![
+            JuceVar::Array(vec![JuceVar::Int(65535), JuceVar::Int(-5)]), // analogue: 0 dB, -128 dB
+            JuceVar::Array(vec![]),                                      // empty digital group (4 bytes!)
+            JuceVar::Array(vec![JuceVar::Int(0), JuceVar::Int(65535)]),  // host
+            JuceVar::Void,                                               // Void reverb group (1 byte!)
+            JuceVar::Array(vec![JuceVar::Int(65535), JuceVar::Int(65535)]),
+            JuceVar::Array(vec![JuceVar::Int(65535), JuceVar::Int(65535)]),
+            JuceVar::Array(vec![JuceVar::Int(65535), JuceVar::Int(0)]),  // comp GR: 0 dB, -30 dB
+        ];
+        for g in &groups {
+            let mut b = Vec::new();
+            write_var(&mut b, g);
+            pkt.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            pkt.extend_from_slice(&b);
+        }
+
+        let mf = parse_meter_packet(&pkt).expect("meter packet with empty groups should parse");
+        assert_eq!(mf.analogue, vec![0.0, -128.0]);
+        assert!(mf.digital.is_empty());
+        assert!(mf.reverb.is_empty());
+        assert_eq!(mf.comp_gr, vec![0.0, -30.0]);
+    }
+
+    #[test]
+    fn truncated_multi_op_diff_is_discarded_atomically() {
+        let p1 = encode_property_change(&[0, 1], "value", &JuceVar::Int(1), 1);
+        let mut combined = Vec::from(&p1[42..]);
+        // Append truncated second opcode (opcode 1 + incomplete path)
+        combined.extend_from_slice(&[0x01, 0x01, 0x05]);
+
+        let total_len = 42 + combined.len();
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.extend_from_slice(&((total_len - 8) as u32).to_le_bytes());
+        frame.extend_from_slice(&((total_len - 16) as u32).to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x00, 0x27, 0x08]);
+        frame.extend_from_slice(&[0x69, 0x00, 0x00, 0x00, 0x01, 0x69, 0x00, 0x00]);
+        frame.extend_from_slice(&[0x00, 0x02]);
+        frame.extend_from_slice(&[0u8; 12]);
+        frame.extend_from_slice(&(combined.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&combined);
+
+        assert!(parse_diff_frame(&frame).is_empty());
     }
 }

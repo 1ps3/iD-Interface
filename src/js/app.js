@@ -36,6 +36,7 @@ let isModeSwitching = false;
 const shell = document.getElementById("appShell");
 const topbarDot = document.getElementById("topbarDot");
 const brandModel = document.getElementById("brandModel");
+const brandModelLabel = document.getElementById("brandModelLabel");
 const srPill = document.getElementById("srPill");
 const bufPill = document.getElementById("bufPill");
 const clkPill = document.getElementById("clkPill");
@@ -44,6 +45,11 @@ const btnPinCompact = document.getElementById("btnPinCompact");
 
 initCustomSelects();
 initStudioTactile();
+
+// Keep backend Direct USB polling informed of document/window visibility so meter traffic pauses in background
+document.addEventListener("visibilitychange", () => {
+  invoke("set_ui_visible", { visible: !document.hidden }).catch(() => {});
+});
 
 // Universal hover scroll-wheel control for all <input type="range"> sliders
 // Steps by 1 whole number per wheel notch (hold Shift for native fine step, e.g. 0.1 dB / 0.05 ms)
@@ -378,12 +384,19 @@ const navBtns = Array.from(document.querySelectorAll(".nav-item[data-tab]"));
 const viewPanes = Array.from(document.querySelectorAll(".view-pane[data-pane]"));
 
 function selectTab(tabId, persist = true) {
+  closeCustomMenu();
   const valid = navBtns.some((b) => b.dataset.tab === tabId) ? tabId : "mixer";
+  let activePane = null;
   navBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === valid));
-  viewPanes.forEach((p) => p.classList.toggle("active", p.dataset.pane === valid));
+  viewPanes.forEach((p) => {
+    const isAct = p.dataset.pane === valid;
+    p.classList.toggle("active", isAct);
+    if (isAct) activePane = p;
+  });
   if (persist) store.saveUiPref("activeTab", valid);
   requestAnimationFrame(() => {
-    syncAllSlidingPills(true);
+    // Scope instant pill snap strictly to the newly revealed pane so .top-nav-tabs glides smoothly!
+    if (activePane) syncAllSlidingPills(true, activePane);
     scheduleSliderFillSync();
   });
 }
@@ -480,25 +493,34 @@ function syncTopbar() {
   brandModel.title = multi
     ? `Switch Audient MK3 Interface (${store.devices.length} connected)`
     : (devName ? `Connected: ${devName}` : "No Audient MK3 Interface Connected");
+  if (topbarDot) {
+    topbarDot.classList.toggle("connected", Boolean(store.connected));
+    topbarDot.classList.toggle("is-ok", Boolean(store.connected));
+  }
+  const labelText = devName || "No Device";
+  if (brandModelLabel) {
+    brandModelLabel.textContent = labelText;
+  }
+  let chev = brandModel.querySelector(".brand-chev");
   if (multi) {
-    const labelSpan = document.createElement("span");
-    labelSpan.textContent = devName || "NO DEVICE";
-    const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    chev.setAttribute("class", "brand-chev");
-    chev.setAttribute("width", "9");
-    chev.setAttribute("height", "9");
-    chev.setAttribute("viewBox", "0 0 12 12");
-    chev.setAttribute("fill", "none");
-    chev.setAttribute("stroke", "currentColor");
-    chev.setAttribute("stroke-width", "1.8");
-    chev.setAttribute("stroke-linecap", "round");
-    chev.setAttribute("stroke-linejoin", "round");
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", "M3 4.5L6 7.5L9 4.5");
-    chev.appendChild(path);
-    brandModel.replaceChildren(labelSpan, chev);
-  } else {
-    brandModel.textContent = devName || "NO DEVICE";
+    if (!chev) {
+      chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      chev.setAttribute("class", "brand-chev");
+      chev.setAttribute("width", "9");
+      chev.setAttribute("height", "9");
+      chev.setAttribute("viewBox", "0 0 12 12");
+      chev.setAttribute("fill", "none");
+      chev.setAttribute("stroke", "currentColor");
+      chev.setAttribute("stroke-width", "1.8");
+      chev.setAttribute("stroke-linecap", "round");
+      chev.setAttribute("stroke-linejoin", "round");
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", "M3 4.5L6 7.5L9 4.5");
+      chev.appendChild(path);
+      brandModel.appendChild(chev);
+    }
+  } else if (chev) {
+    chev.remove();
   }
 
   const sr = store.getOptionLabel(store.paths.sampleRate, "—");

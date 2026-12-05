@@ -862,33 +862,36 @@ export function createCompactWidget(rootEl, store, invoke) {
         prefixPlus: false,
         onChange: (val) => {
           if (p.mainVol) store.setParam(p.mainVol, val);
-          else invoke("set_volume", { db: val });
         },
       };
       const syncMain = () => {
         const v = store.getVal(p.mainVol);
-        isMuted = Boolean(store.getVal(p.mainMute, 0));
+        isMuted = Boolean(store.getVal(p.mainMute, 0)) || Boolean(store.getVal(p.globalMute, 0));
         if (!isDragging && !isScrolling && typeof v === "number") renderDial(v, false);
         else renderDial(currentVal, isDragging || isScrolling);
       };
       bind(p.mainVol, syncMain);
       bind(p.mainMute, syncMain);
+      bind(p.globalMute, syncMain);
       syncMain();
 
-      setCtxButton(0, "MUTE", () => p.mainMute && store.toggleParam(p.mainMute));
+      setCtxButton(0, "MUTE", () => {
+        if (p.globalMute && store.getVal(p.globalMute, 0)) store.setParam(p.globalMute, 0);
+        else if (p.mainMute) store.toggleParam(p.mainMute);
+      });
       setCtxButton(1, "DIM", () => p.dim && store.toggleParam(p.dim));
       setCtxButton(2, "MONO", () => p.mono && store.toggleParam(p.mono));
       setCtxButton(3, "ALT", () => p.speakerSel && store.setParam(p.speakerSel, store.getVal(p.speakerSel, 0) ? 0 : 1));
 
       const syncBtns = () => {
-        setBtnTone(0, Boolean(store.getVal(p.mainMute, 0)), "is-mute");
+        setBtnTone(0, Boolean(store.getVal(p.mainMute, 0)) || Boolean(store.getVal(p.globalMute, 0)), "is-mute");
         setBtnTone(1, Boolean(store.getVal(p.dim, 0)), "is-active");
         setBtnTone(2, Boolean(store.getVal(p.mono, 0)), "is-active");
         const isAlt = Boolean(store.getVal(p.speakerSel, 0));
         ctxBtns[3].textContent = isAlt ? "ALT" : "SPK";
         setBtnTone(3, isAlt, "is-active");
       };
-      [p.mainMute, p.dim, p.mono, p.speakerSel].forEach((bp) => bind(bp, syncBtns));
+      [p.mainMute, p.globalMute, p.dim, p.mono, p.speakerSel].forEach((bp) => bind(bp, syncBtns));
       syncBtns();
       return;
     }
@@ -911,12 +914,13 @@ export function createCompactWidget(rootEl, store, invoke) {
       };
       const syncHp = () => {
         const v = store.getVal(p.hp1Vol);
-        isMuted = Boolean(store.getVal(p.hp1Mute, 0));
+        isMuted = Boolean(store.getVal(p.hp1Mute, 0)) || Boolean(store.getVal(p.globalMute, 0));
         if (!isDragging && !isScrolling && typeof v === "number") renderDial(v, false);
         else renderDial(currentVal, isDragging || isScrolling);
       };
       bind(p.hp1Vol, syncHp);
       bind(p.hp1Mute, syncHp);
+      bind(p.globalMute, syncHp);
       syncHp();
 
       setCtxButton(0, "MUTE", () => p.hp1Mute && store.toggleParam(p.hp1Mute));
@@ -1222,6 +1226,7 @@ export function createCompactWidget(rootEl, store, invoke) {
   });
 
   store.onMeters((mf) => {
+    if (document.hidden || rootEl.offsetParent === null) return;
     const meta = getTargetMeta(activeTarget);
     let l = -128;
     let r = -128;

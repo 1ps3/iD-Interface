@@ -301,7 +301,7 @@ export function createMixerView(container, store) {
 
   container.innerHTML = `
     <div class="mixer-toolbar">
-      <div class="bus-tabs" id="mixerBusTabs">
+      <div class="bus-tabs" id="mixerBusTabs" data-pill-key="mixer-bus">
         <button class="bus-tab active" data-bus="0">MAIN MIX</button>
         <button class="bus-tab" data-bus="1">MIX A</button>
         <button class="bus-tab" data-bus="2">MIX B</button>
@@ -438,13 +438,14 @@ export function createMixerView(container, store) {
   }
 
   function captureCurrentScene() {
-    const snap = { buses: [], monitor: {}, preamps: [], dsp: [] };
+    const snap = { buses: [], reverb: null, monitor: {}, preamps: [], dsp: [] };
     const p = store.paths;
     if (p.mixer) {
       for (let b = 0; b < 4; b++) {
         const busPath = [...p.mixer, b];
         const busNode = store.getNode(busPath);
         if (!busNode?.children) continue;
+        const busVolP = store.findParamPath(busPath, "Vol");
         const pairs = [];
         busNode.children.forEach((child, cIdx) => {
           if (child.tag !== "Pair") return;
@@ -463,7 +464,19 @@ export function createMixerView(container, store) {
             m1: ch1 ? store.getVal(store.findParamPath(ch1, "Mute"), 0) : null,
           });
         });
-        snap.buses.push({ bus: b, pairs });
+        snap.buses.push({ bus: b, vol: busVolP ? store.getVal(busVolP, 0) : null, pairs });
+        if (b === 3) {
+          const decP = store.findParamPath(busPath, "Decay");
+          const dmpP = store.findParamPath(busPath, "Damping");
+          const blnP = store.findParamPath(busPath, "Blend");
+          if (decP || dmpP || blnP) {
+            snap.reverb = {
+              decay: decP ? store.getVal(decP) : null,
+              damping: dmpP ? store.getVal(dmpP) : null,
+              blend: blnP ? store.getVal(blnP) : null,
+            };
+          }
+        }
       }
     }
     if (p.monitorControl) {
@@ -490,9 +503,12 @@ export function createMixerView(container, store) {
         const compP = store.findChildPath(chP, (c) => c.tag === "Compressor");
         if (chInfo.isAnalog) {
           const apfP = eqP ? store.findChildPath(eqP, (c) => c.tag === "Band" && c.props?.name === "APF") : null;
+          const slP = store.findParamPath(chP, "StereoLink");
           snap.preamps.push({
             ch,
             g: store.getVal(store.findParamPath(chP, "G")),
+            trim: store.getVal(store.findParamPath(chP, "Trim")),
+            link: slP ? store.getVal(slP) : null,
             mute: store.getVal(store.findParamPath(chP, "Mute")),
             hmx: store.getVal(store.findParamPath(chP, "HMX")),
             air: store.getVal(store.findParamPath(chP, "AIR")),
@@ -502,6 +518,12 @@ export function createMixerView(container, store) {
             plrty: store.getVal(store.findParamPath(chP, "plrty")),
             apfT: apfP ? store.getVal(store.findParamPath(apfP, "T")) : null,
             apfPhase: apfP ? store.getVal(store.findParamPath(apfP, "Phase")) : null,
+          });
+        } else {
+          snap.preamps.push({
+            ch,
+            isDig: true,
+            trim: store.getVal(store.findParamPath(chP, "Trim")),
           });
         }
         const eqBands = [];
@@ -538,6 +560,52 @@ export function createMixerView(container, store) {
     return snap;
   }
 
+  function applySceneMixerOnly(snap) {
+    if (!snap?.buses || !store.paths.mixer) return false;
+    isApplyingScene = true;
+    const setIfChanged = (path, val) => {
+      if (!path || val == null) return;
+      const cur = store.getVal(path);
+      if (typeof cur === "number" && typeof val === "number") {
+        if (Math.abs(cur - val) < 1e-4) return;
+      } else if (cur === val) {
+        return;
+      }
+      store.setParam(path, val);
+    };
+    try {
+      for (const bEntry of snap.buses) {
+        const busPath = [...store.paths.mixer, bEntry.bus];
+        const busNode = store.getNode(busPath);
+        if (!busNode?.children) continue;
+        if (bEntry.vol != null) {
+          setIfChanged(store.findParamPath(busPath, "Vol"), bEntry.vol);
+        }
+        for (const pr of bEntry.pairs || []) {
+          const pairPath = store.findChildPath(busPath, (c) => c.tag === "Pair" && c.props?.index === pr.idx);
+          if (!pairPath) continue;
+          const linkP = store.findParamPath(pairPath, "StereoLink");
+          const ch0 = store.findChildPath(pairPath, (c) => c.tag === "Channel" && c.props?.index === 0);
+          const ch1 = store.findChildPath(pairPath, (c) => c.tag === "Channel" && c.props?.index === 1);
+          if (ch1) setIfChanged(linkP, pr.link);
+          if (ch0) {
+            setIfChanged(store.findParamPath(ch0, "Vol"), pr.v0);
+            setIfChanged(store.findParamPath(ch0, "Pan"), pr.p0);
+            setIfChanged(store.findParamPath(ch0, "Mute"), pr.m0);
+          }
+          if (ch1) {
+            setIfChanged(store.findParamPath(ch1, "Vol"), pr.v1);
+            setIfChanged(store.findParamPath(ch1, "Pan"), pr.p1);
+            setIfChanged(store.findParamPath(ch1, "Mute"), pr.m1);
+          }
+        }
+      }
+      return true;
+    } finally {
+      isApplyingScene = false;
+    }
+  }
+
   function applySceneSnapshot(snap) {
     if (!snap) return false;
     isApplyingScene = true;
@@ -558,6 +626,9 @@ export function createMixerView(container, store) {
           const busPath = [...p.mixer, bEntry.bus];
           const busNode = store.getNode(busPath);
           if (!busNode?.children) continue;
+          if (bEntry.vol != null) {
+            setIfChanged(store.findParamPath(busPath, "Vol"), bEntry.vol);
+          }
           for (const pr of bEntry.pairs || []) {
             const pairPath = store.findChildPath(busPath, (c) => c.tag === "Pair" && c.props?.index === pr.idx);
             if (!pairPath) continue;
@@ -576,6 +647,12 @@ export function createMixerView(container, store) {
               setIfChanged(store.findParamPath(ch1, "Mute"), pr.m1);
             }
           }
+        }
+        if (snap.reverb) {
+          const bus3Path = [...p.mixer, 3];
+          setIfChanged(store.findParamPath(bus3Path, "Decay"), snap.reverb.decay);
+          setIfChanged(store.findParamPath(bus3Path, "Damping"), snap.reverb.damping);
+          setIfChanged(store.findParamPath(bus3Path, "Blend"), snap.reverb.blend);
         }
       }
 
@@ -600,6 +677,8 @@ export function createMixerView(container, store) {
           if (!chP) continue;
           const map = [
             ["G", pr.g],
+            ["Trim", pr.trim],
+            ["StereoLink", pr.link],
             ["Mute", pr.mute],
             ["HMX", pr.hmx],
             ["AIR", pr.air],
@@ -740,7 +819,6 @@ export function createMixerView(container, store) {
 
   window.addEventListener("beforeunload", () => {
     persistWorkingSceneNow();
-    window.__TAURI__?.core?.invoke("save_hardware_boot_state").catch(() => {});
   });
 
   btnSceneSave?.addEventListener("click", () => {
@@ -942,7 +1020,7 @@ export function createMixerView(container, store) {
         </select>
       </div>
       ${!isReverb ? `
-      <div class="seg-group full-width insp-subtabs">
+      <div class="seg-group full-width insp-subtabs" data-pill-key="insp-subtabs">
         <button class="seg-btn ${inspectorTab === "strip" ? "active" : ""}" data-itab="strip">STRIP</button>
         <button class="seg-btn ${inspectorTab === "eq" ? "active" : ""}" data-itab="eq">EQ</button>
         <button class="seg-btn ${inspectorTab === "comp" ? "active" : ""}" data-itab="comp">COMP</button>
@@ -954,20 +1032,29 @@ export function createMixerView(container, store) {
       selectInspectedChannel(Number(e.target.value));
     });
 
-    navCol.querySelectorAll(".insp-subtabs .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => {
-        inspectorTab = b.dataset.itab;
-        store.saveUiPref("inspectorTab", inspectorTab);
-        buildInspector();
-      });
-    });
-
     const content = document.createElement("div");
     content.className = "insp-content pair-fade-in";
     inspectorEl.appendChild(content);
 
-    // 1) REVERB ENGINE DECK
-    if (isReverb) {
+    const subtabBtns = Array.from(navCol.querySelectorAll(".insp-subtabs .seg-btn"));
+    subtabBtns.forEach((b) => {
+      b.addEventListener("click", () => {
+        if (inspectorTab === b.dataset.itab) return;
+        inspectorTab = b.dataset.itab;
+        store.saveUiPref("inspectorTab", inspectorTab);
+        subtabBtns.forEach((sb) => sb.classList.toggle("active", sb.dataset.itab === inspectorTab));
+        renderInspectorContent();
+      });
+    });
+
+    function renderInspectorContent() {
+      inspectorBindings.clear();
+      inspectorGrBar = null;
+      inspectorGrVal = null;
+      content.innerHTML = "";
+
+      // 1) REVERB ENGINE DECK
+      if (isReverb) {
       const revMix = [...store.paths.mixer, 3];
       const decayPath = store.findParamPath(revMix, "Decay");
       const dampPath = store.findParamPath(revMix, "Damping");
@@ -1222,8 +1309,16 @@ export function createMixerView(container, store) {
         syncTone();
 
         // Double-click EQ/COMP pill jumps straight to EQ/COMP sub-tab
-        content.querySelector("#iEqBtn").addEventListener("dblclick", () => { inspectorTab = "eq"; buildInspector(); });
-        content.querySelector("#iCompBtn").addEventListener("dblclick", () => { inspectorTab = "comp"; buildInspector(); });
+        content.querySelector("#iEqBtn").addEventListener("dblclick", () => {
+          inspectorTab = "eq";
+          subtabBtns.forEach((sb) => sb.classList.toggle("active", sb.dataset.itab === inspectorTab));
+          renderInspectorContent();
+        });
+        content.querySelector("#iCompBtn").addEventListener("dblclick", () => {
+          inspectorTab = "comp";
+          subtabBtns.forEach((sb) => sb.classList.toggle("active", sb.dataset.itab === inspectorTab));
+          renderInspectorContent();
+        });
 
         const orbitBtns = Array.from(content.querySelectorAll("#iOrbitSeg .orbit-btn"));
         const syncOrbit = () => {
@@ -1268,7 +1363,23 @@ export function createMixerView(container, store) {
         syncRev();
       } else {
         // Digital Input (DIG 1..8) Strip Summary
+        const digTrimPath = store.findParamPath(chPath, "Trim");
+        const initDigTrim = digTrimPath ? Number(store.getVal(digTrimPath, 0)) : 0;
         content.innerHTML = `
+          ${
+            digTrimPath
+              ? `
+          <div class="insp-module insp-fx-mod">
+            <div class="insp-send-head">
+              <span class="micro-label">DIGITAL TRIM</span>
+              <span class="insp-send-val" id="iDigTrimVal">${initDigTrim > 0 ? `+${initDigTrim.toFixed(1)}` : initDigTrim.toFixed(1)} dB</span>
+            </div>
+            <div class="insp-send-row">
+              <input type="range" class="mini-slider" id="iDigTrim" min="-12" max="15" step="0.5" value="${initDigTrim}" />
+            </div>
+          </div>`
+              : ""
+          }
           <div class="insp-module insp-fx-mod">
             <span class="micro-label">DIGITAL CHANNEL DSP</span>
             <div class="insp-fx-btns">
@@ -1301,6 +1412,28 @@ export function createMixerView(container, store) {
         wireD("#iEqBtn", eqBypsPath, true, dspEditable);
         wireD("#iCompBtn", compBypsPath, true, dspEditable);
         wireD("#iRecFx", recFxPath, false, store.isEditable(recFxPath));
+
+        const slDigTrim = content.querySelector("#iDigTrim");
+        const lbDigTrim = content.querySelector("#iDigTrimVal");
+        if (slDigTrim && lbDigTrim && digTrimPath) {
+          const syncDigTrim = () => {
+            const tv = Number(store.getVal(digTrimPath, 0)) || 0;
+            slDigTrim.value = String(tv);
+            lbDigTrim.textContent = `${tv > 0 ? `+${tv.toFixed(1)}` : tv.toFixed(1)} dB`;
+          };
+          slDigTrim.addEventListener("input", () => {
+            const tv = Number(slDigTrim.value) || 0;
+            lbDigTrim.textContent = `${tv > 0 ? `+${tv.toFixed(1)}` : tv.toFixed(1)} dB`;
+            store.setParam(digTrimPath, tv);
+          });
+          slDigTrim.addEventListener("dblclick", () => {
+            slDigTrim.value = "0";
+            lbDigTrim.textContent = "0.0 dB";
+            store.setParam(digTrimPath, 0);
+          });
+          bindInsp(digTrimPath, syncDigTrim);
+          syncDigTrim();
+        }
 
         const btnRevOn = content.querySelector("#iRevOn");
         const slRev = content.querySelector("#iRevSend");
@@ -1432,6 +1565,12 @@ export function createMixerView(container, store) {
 
       const curBand = () => bands[selectedEqBand] || bands[0];
       const isEqActive = () => dspEditable && !store.getVal(eqBypsPath, 1);
+      const ensureBandActive = (b, idx) => {
+        if (b?.t && Number(store.getVal(b.t, 11)) === 11) {
+          const defT = (EQ_DEFAULT_BANDS[idx] || EQ_DEFAULT_BANDS[1]).t;
+          store.setParam(b.t, defT);
+        }
+      };
       const ensureEqEngaged = () => {
         if (dspEditable && eqBypsPath && store.getVal(eqBypsPath, 1)) {
           store.setParam(eqBypsPath, 0);
@@ -1492,8 +1631,9 @@ export function createMixerView(container, store) {
         onChange: (v) => {
           const b = curBand();
           if (b && dspEditable) {
+            ensureBandActive(b, selectedEqBand);
             ensureEqEngaged();
-            store.setParam(b.f, Math.round(v), { silent: true });
+            store.setParam(b.f, Math.round(v));
             scheduleDrawGraph();
           }
         },
@@ -1507,8 +1647,9 @@ export function createMixerView(container, store) {
         onChange: (v) => {
           const b = curBand();
           if (b && dspEditable) {
+            ensureBandActive(b, selectedEqBand);
             ensureEqEngaged();
-            store.setParam(b.g, Math.round(v * 10) / 10, { silent: true });
+            store.setParam(b.g, Math.round(v * 10) / 10);
             scheduleDrawGraph();
           }
         },
@@ -1521,8 +1662,9 @@ export function createMixerView(container, store) {
         onChange: (v) => {
           const b = curBand();
           if (b && dspEditable) {
+            ensureBandActive(b, selectedEqBand);
             ensureEqEngaged();
-            store.setParam(b.q, Math.round(v * 10) / 10, { silent: true });
+            store.setParam(b.q, Math.round(v * 10) / 10);
             scheduleDrawGraph();
           }
         },
@@ -1543,7 +1685,9 @@ export function createMixerView(container, store) {
           e.stopPropagation();
           selectBand(idx);
           if (!dspEditable) return;
+          ensureBandActive(b, idx);
           ensureEqEngaged();
+          syncSelectedBandControls();
           draggingBandIdx = idx;
           dragRect = svgEl.getBoundingClientRect();
           g.setPointerCapture(e.pointerId);
@@ -1554,8 +1698,8 @@ export function createMixerView(container, store) {
           const sy = ((e.clientY - dragRect.top) / dragRect.height) * 96;
           const nf = Math.round(xToFreq(sx));
           const ng = Math.round(yToDb(sy) * 10) / 10;
-          store.setParam(b.f, nf, { silent: true });
-          store.setParam(b.g, ng, { silent: true });
+          store.setParam(b.f, nf);
+          store.setParam(b.g, ng);
           kFreq.setValue(nf);
           kGain.setValue(ng);
           scheduleDrawGraph();
@@ -1575,10 +1719,11 @@ export function createMixerView(container, store) {
             e.preventDefault();
             e.stopPropagation();
             selectBand(idx);
+            ensureBandActive(b, idx);
             ensureEqEngaged();
             const curQ = Number(store.getVal(b.q, 1));
             const nextQ = Math.max(0.5, Math.min(12, Math.round((curQ + (e.deltaY < 0 ? 0.3 : -0.3)) * 10) / 10));
-            store.setParam(b.q, nextQ, { silent: true });
+            store.setParam(b.q, nextQ);
             kQ.setValue(nextQ);
             scheduleDrawGraph();
           },
@@ -1695,7 +1840,14 @@ export function createMixerView(container, store) {
         content.querySelector(".insp-eq-knobs-mod")?.classList.toggle("is-bypassed", faded);
         syncSelectedBandControls();
       };
-      btnOn.addEventListener("click", () => dspEditable && store.toggleParam(eqBypsPath));
+      btnOn.addEventListener("click", () => {
+        if (!dspEditable) return;
+        const turningOn = Boolean(store.getVal(eqBypsPath, 1));
+        if (turningOn && bands.every((b) => Number(store.getVal(b.t, 11)) === 11)) {
+          bands.forEach((b, idx) => ensureBandActive(b, idx));
+        }
+        store.toggleParam(eqBypsPath);
+      });
       bindInsp(eqBypsPath, syncEqOn);
       bands.forEach((b) => [b.t, b.f, b.g, b.q].forEach((p) => bindInsp(p, syncSelectedBandControls)));
       syncEqOn();
@@ -1802,13 +1954,13 @@ export function createMixerView(container, store) {
         unit.className = "insp-knob-unit";
         unit.innerHTML = `
           <span class="micro-label">${sp.label}</span>
-          <div class="insp-knob-comp" id="ck"></div>
+          <div class="insp-knob-comp"></div>
           <span class="knob-sub-unit">${sp.sub}</span>
         `;
         knobsHost.appendChild(unit);
 
         const rawInit = p ? Number(store.getVal(p, sp.defaultVal / (sp.scale || 1))) : sp.defaultVal / (sp.scale || 1);
-        const knob = createKnob(unit.querySelector("#ck"), {
+        const knob = createKnob(unit.querySelector(".insp-knob-comp"), {
           min: sp.min,
           max: sp.max,
           muteAtMin: false,
@@ -1865,6 +2017,9 @@ export function createMixerView(container, store) {
       bindInsp(compBypsPath, syncCompOn);
       syncCompOn();
     }
+    }
+
+    renderInspectorContent();
   }
 
   function cleanupAll() {
@@ -2036,59 +2191,59 @@ export function createMixerView(container, store) {
           <div class="pair-head-row">
             <div class="strip-head clickable-head head-left" ${inspAttr0}>
               <div class="strip-nums">${num0}</div>
-              <div class="strip-subtag">${escapeHtml(`${meta.tag} ${meta.tags[0]}`)}<span class="pip-48" id="pip48_0" title="48V Phantom Power ON"></span></div>
-              <div class="strip-name scribble-name" id="name0" title="Double-click to rename"></div>
+              <div class="strip-subtag">${escapeHtml(`${meta.tag} ${meta.tags[0]}`)}<span class="pip-48" data-role="pip48_0" title="48V Phantom Power ON"></span></div>
+              <div class="strip-name scribble-name" data-role="name0" title="Double-click to rename"></div>
             </div>
             <span class="pair-plus-glyph" aria-hidden="true">+</span>
             <div class="strip-head clickable-head head-right" ${inspAttr1}>
               <div class="strip-nums">${num1 ?? ""}</div>
-              <div class="strip-subtag">${hasCh1 ? escapeHtml(`${meta.tag} ${meta.tags[1]}`) : ""}<span class="pip-48" id="pip48_1" title="48V Phantom Power ON"></span></div>
-              <div class="strip-name scribble-name" id="name1" title="Double-click to rename"></div>
+              <div class="strip-subtag">${hasCh1 ? escapeHtml(`${meta.tag} ${meta.tags[1]}`) : ""}<span class="pip-48" data-role="pip48_1" title="48V Phantom Power ON"></span></div>
+              <div class="strip-name scribble-name" data-role="name1" title="Double-click to rename"></div>
             </div>
           </div>
 
           <div class="pair-pan-bridge">
             <div class="pan-slot pan-left">
-              <div class="pan-knob-host" id="pan0"></div>
+              <div class="pan-knob-host" data-role="pan0"></div>
               <div class="pan-lr"><span>L</span><span>R</span></div>
             </div>
             <div class="pan-link-connector">
               <span class="pan-link-line"></span>
-              <button class="link-pill pan-link-pill" id="btnLink" title="Toggle Mono / Stereo Link">MONO</button>
+              <button class="link-pill pan-link-pill" data-role="btnLink" title="Toggle Mono / Stereo Link">MONO</button>
               <span class="pan-link-line"></span>
             </div>
             <div class="pan-slot pan-right">
-              <div class="pan-knob-host" id="pan1"></div>
+              <div class="pan-knob-host" data-role="pan1"></div>
               <div class="pan-lr"><span>L</span><span>R</span></div>
             </div>
           </div>
 
           <div class="pair-ms-area">
             <div class="strip-ms-row ms-left">
-              <button class="ms-btn mute-btn" id="btnMute0">MUTE</button>
-              <button class="ms-btn solo-btn" id="btnSolo0">SOLO</button>
+              <button class="ms-btn mute-btn" data-role="btnMute0">MUTE</button>
+              <button class="ms-btn solo-btn" data-role="btnSolo0">SOLO</button>
             </div>
             <div class="strip-ms-row ms-right">
-              <button class="ms-btn mute-btn" id="btnMute1">MUTE</button>
-              <button class="ms-btn solo-btn" id="btnSolo1">SOLO</button>
+              <button class="ms-btn mute-btn" data-role="btnMute1">MUTE</button>
+              <button class="ms-btn solo-btn" data-role="btnSolo1">SOLO</button>
             </div>
           </div>
 
           <div class="pair-peak-row">
-            <div class="pair-peak-cell" id="peak0"></div>
-            <div class="pair-peak-cell" id="peak1"></div>
+            <div class="pair-peak-cell" data-role="peak0"></div>
+            <div class="pair-peak-cell" data-role="peak1"></div>
           </div>
 
           <div class="pair-stage">
-            <div class="stage-slot slot-meter-0" id="meter0"></div>
-            <div class="stage-slot slot-fader-0" id="fader0"></div>
-            <div class="stage-slot slot-meter-1" id="meter1"></div>
-            <div class="stage-slot slot-fader-1" id="fader1"></div>
+            <div class="stage-slot slot-meter-0" data-role="meter0"></div>
+            <div class="stage-slot slot-fader-0" data-role="fader0"></div>
+            <div class="stage-slot slot-meter-1" data-role="meter1"></div>
+            <div class="stage-slot slot-fader-1" data-role="fader1"></div>
           </div>
 
           <div class="pair-db-row">
-            <div class="strip-db-readout db-left" id="db0">0 dB</div>
-            <div class="strip-db-readout db-right" id="db1">0 dB</div>
+            <div class="strip-db-readout db-left" data-role="db0">0 dB</div>
+            <div class="strip-db-readout db-right" data-role="db1">0 dB</div>
           </div>
         </div>
       `;
@@ -2136,8 +2291,8 @@ export function createMixerView(container, store) {
           inp.addEventListener("blur", () => commit(false));
         });
       }
-      const name0El = pairCard.querySelector("#name0");
-      const name1El = pairCard.querySelector("#name1");
+      const name0El = pairCard.querySelector('[data-role="name0"]');
+      const name1El = pairCard.querySelector('[data-role="name1"]');
       if (name0El) name0El.textContent = dispName0;
       if (name1El) name1El.textContent = dispName1;
       wireScribble(name0El, key0, ch0.name);
@@ -2150,7 +2305,7 @@ export function createMixerView(container, store) {
           if (meta.inputChs[side] == null) return;
           const inCh = getInputChannelPath(meta.inputChs[side]);
           const p48 = inCh ? store.findParamPath(inCh, "48V") : null;
-          const pip = pairCard.querySelector(`#pip48_${side}`);
+          const pip = pairCard.querySelector(`[data-role="pip48_${side}"]`);
           if (p48 && pip) {
             const syncPip = () => pip.classList.toggle("on", Boolean(store.getVal(p48, 0)));
             bindLocal(p48, syncPip);
@@ -2159,7 +2314,7 @@ export function createMixerView(container, store) {
         });
       }
 
-      const pan0 = createKnob(pairCard.querySelector("#pan0"), {
+      const pan0 = createKnob(pairCard.querySelector('[data-role="pan0"]'), {
         min: -64, max: 64, centerZero: true, muteAtMin: false, showUnit: false, compact: true, showTicks: false,
         wheelStep: 4, fineWheelStep: 1,
         defaultValue: store.getVal(ch0.pan, 0),
@@ -2169,7 +2324,7 @@ export function createMixerView(container, store) {
 
       let pan1 = null;
       if (hasCh1) {
-        pan1 = createKnob(pairCard.querySelector("#pan1"), {
+        pan1 = createKnob(pairCard.querySelector('[data-role="pan1"]'), {
           min: -64, max: 64, centerZero: true, muteAtMin: false, showUnit: false, compact: true, showTicks: false,
           wheelStep: 4, fineWheelStep: 1,
           defaultValue: store.getVal(ch1.pan, 0),
@@ -2178,12 +2333,12 @@ export function createMixerView(container, store) {
         bindLocal(ch1.pan, (v) => pan1.setValue(v));
       }
 
-      const btnLink = pairCard.querySelector("#btnLink");
+      const btnLink = pairCard.querySelector('[data-role="btnLink"]');
       if (!hasCh1 && btnLink) btnLink.disabled = true;
-      const btnMute0 = pairCard.querySelector("#btnMute0");
-      const btnSolo0 = pairCard.querySelector("#btnSolo0");
-      const btnMute1 = pairCard.querySelector("#btnMute1");
-      const btnSolo1 = pairCard.querySelector("#btnSolo1");
+      const btnMute0 = pairCard.querySelector('[data-role="btnMute0"]');
+      const btnSolo0 = pairCard.querySelector('[data-role="btnSolo0"]');
+      const btnMute1 = pairCard.querySelector('[data-role="btnMute1"]');
+      const btnSolo1 = pairCard.querySelector('[data-role="btnSolo1"]');
 
       const syncMS = () => {
         const m0 = Boolean(store.getVal(ch0.mute, 0));
@@ -2230,24 +2385,25 @@ export function createMixerView(container, store) {
         bindLocal(ch1.solo, syncMS);
       }
 
-      const meter0 = createMonoMeter(pairCard.querySelector("#meter0"), {
+      const meter0 = createMonoMeter(pairCard.querySelector('[data-role="meter0"]'), {
         scaleSide: "left",
-        peakContainer: pairCard.querySelector("#peak0"),
+        peakContainer: pairCard.querySelector('[data-role="peak0"]'),
       });
       const meter1 = hasCh1
-        ? createMonoMeter(pairCard.querySelector("#meter1"), {
+        ? createMonoMeter(pairCard.querySelector('[data-role="meter1"]'), {
             scaleSide: "left",
-            peakContainer: pairCard.querySelector("#peak1"),
+            peakContainer: pairCard.querySelector('[data-role="peak1"]'),
           })
         : null;
 
-      const db0El = pairCard.querySelector("#db0");
-      const db1El = pairCard.querySelector("#db1");
+      const db0El = pairCard.querySelector('[data-role="db0"]');
+      const db1El = pairCard.querySelector('[data-role="db1"]');
       const setDbReadout = (el, v) => {
         if (v <= FADER_MIN) {
           el.innerHTML = INF_SVG;
         } else {
-          const r = Math.round(v);
+          const raw = Math.round(v);
+          const r = raw === 0 ? 0 : raw;
           el.textContent = r > 0 ? `+${r} dB` : `${r} dB`;
         }
       };
@@ -2257,7 +2413,7 @@ export function createMixerView(container, store) {
       const initV0 = store.getVal(ch0.vol, 0);
       const initV1 = hasCh1 ? store.getVal(ch1.vol, 0) : 0;
 
-      fader0 = createFader(pairCard.querySelector("#fader0"), {
+      fader0 = createFader(pairCard.querySelector('[data-role="fader0"]'), {
         defaultValue: initV0,
         onChange: (v) => {
           setDbReadout(db0El, v);
@@ -2272,7 +2428,7 @@ export function createMixerView(container, store) {
       setDbReadout(db0El, initV0);
 
       if (hasCh1) {
-        fader1 = createFader(pairCard.querySelector("#fader1"), {
+        fader1 = createFader(pairCard.querySelector('[data-role="fader1"]'), {
           defaultValue: initV1,
           onChange: (v) => {
             setDbReadout(db1El, v);
@@ -2377,6 +2533,15 @@ export function createMixerView(container, store) {
           const v0 = fader0.getValue();
           fader1.setValue(v0, true);
           setDbReadout(db1El, v0);
+          if (ch1.vol && Math.abs(Number(store.getVal(ch1.vol, v0)) - v0) > 0.05) {
+            store.setParam(ch1.vol, v0);
+          }
+          if (ch0.pan && ch1.pan && store.getVal(ch0.pan, 0) === 0 && store.getVal(ch1.pan, 0) === 0) {
+            store.setParam(ch0.pan, -64);
+            store.setParam(ch1.pan, 64);
+            pan0.setValue(-64);
+            pan1.setValue(64);
+          }
         }
         syncMS();
         highlightSelectedChannel();
@@ -2386,7 +2551,7 @@ export function createMixerView(container, store) {
         if (!linkPath || !hasCh1) return;
         const next = isStereo ? 0 : 1;
         store.setParam(linkPath, next);
-        if (preampLinkPath) store.setParam(preampLinkPath, next);
+        if (preampLinkPath && activeBusIdx === 0) store.setParam(preampLinkPath, next);
         if (next === 1) {
           const v0 = fader0.getValue();
           const m = store.getVal(ch0.mute, 0) || store.getVal(ch1.mute, 0) ? 1 : 0;
@@ -2411,8 +2576,10 @@ export function createMixerView(container, store) {
 
       syncLinkState();
 
+      const preampLinkKey = preampLinkPath ? pathKey(preampLinkPath) : null;
       pairRecords.push({
         linkKey,
+        preampLinkKey,
         syncLinkState,
         cleanup() {
           fader0.cancelInteraction();
@@ -2503,6 +2670,14 @@ export function createMixerView(container, store) {
         ? bucket.activeSceneIdx
         : -1;
     syncSceneButtons();
+    if (
+      activeSceneIdx >= 0 &&
+      store.isPrefsLoaded() &&
+      store.getActiveDeviceEntry()?.engine === "adm" &&
+      bucket.scenes?.[activeSceneIdx]
+    ) {
+      applySceneMixerOnly(bucket.scenes[activeSceneIdx]);
+    }
     rebuildMixer();
     if (activeSceneIdx === -1 && store.paths.mixer && store.isPrefsLoaded() && !bucket.workingScene) {
       persistWorkingSceneNow();
@@ -2523,7 +2698,7 @@ export function createMixerView(container, store) {
     if (inspCbs) inspCbs.forEach((fn) => fn(value));
 
     for (const rec of pairRecords) {
-      if (rec.linkKey === k) {
+      if (rec.linkKey === k || (rec.preampLinkKey && rec.preampLinkKey === k && activeBusIdx === 0)) {
         rec.syncLinkState();
         return;
       }
@@ -2538,8 +2713,9 @@ export function createMixerView(container, store) {
     const revId = store.getDeviceTopology().reverbChannelId;
     if (inspectorGrBar && inspectorGrVal && inspectedChannel !== revId && inspectedChannel >= 0) {
       const gr = mf.comp_gr?.[inspectedChannel] ?? 0;
-      inspectorGrBar.style.width = `${Math.min(100, (Math.abs(gr) / 20) * 100).toFixed(1)}%`;
-      inspectorGrVal.textContent = `${gr.toFixed(1)} dB`;
+      const cleanGr = Math.abs(gr) < 0.05 ? 0 : gr;
+      inspectorGrBar.style.width = `${Math.min(100, (Math.abs(cleanGr) / 20) * 100).toFixed(1)}%`;
+      inspectorGrVal.textContent = `${cleanGr.toFixed(1)} dB`;
     }
   });
 

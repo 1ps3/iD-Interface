@@ -4,7 +4,7 @@ import { createKnob } from "../components/knob.js";
 import { createStereoMeter } from "../components/meter.js";
 import { createMixWaveform } from "../components/waveform.js";
 import { openCustomMenu } from "../components/select.js";
-import { pathKey } from "../store.js";
+import { pathKey, escapeHtml } from "../store.js";
 
 const WAVE_SOURCES = [
   { id: "mix0", name: "MAIN MIX", cls: "wave-main", read: (mf) => [mf.mixbus?.[0] ?? -128, mf.mixbus?.[1] ?? -128] },
@@ -174,13 +174,6 @@ export function createMasterDock(container, store) {
     });
   });
 
-  mainSrcSel.addEventListener("change", () => {
-    const v = Number(mainSrcSel.value);
-    if (store.paths.mainSrc) store.setParam(store.paths.mainSrc, v);
-    lastMainSrc = v;
-    setWaveSource(waveIdFromMainSrc(v), true);
-  });
-
   let pendingHpLoudModal = null;
   let pendingHpLoudKeyHandler = null;
   function dismissHpLoudModal() {
@@ -193,7 +186,8 @@ export function createMasterDock(container, store) {
       pendingHpLoudModal = null;
     }
   }
-  function confirmHpVirtualThru(onConfirm, onCancel) {
+
+  function confirmLoudVirtualThru(targetLabel, onConfirm, onCancel) {
     dismissHpLoudModal();
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
@@ -201,7 +195,7 @@ export function createMasterDock(container, store) {
       <div class="modal-card" role="dialog" aria-modal="true">
         <div class="modal-icon">!</div>
         <h3>This Could Be Loud!</h3>
-        <p>'VIRTUAL THRU' routes the output from your computer directly to Headphones 1 without any mixer volume control. This could be loud!</p>
+        <p>'VIRTUAL THRU' routes the output from your computer directly to ${escapeHtml(targetLabel)} without any mixer volume control. This could be loud!</p>
         <div class="modal-actions">
           <button type="button" class="action-btn" id="btnDockLoudCancel">CANCEL</button>
           <button type="button" class="action-btn danger-btn" id="btnDockLoudConfirm">CONFIRM</button>
@@ -233,12 +227,36 @@ export function createMasterDock(container, store) {
     pendingHpLoudModal = backdrop;
   }
 
+  mainSrcSel.addEventListener("change", () => {
+    const v = Number(mainSrcSel.value);
+    const prev = store.paths.mainSrc ? Number(store.getVal(store.paths.mainSrc, 0)) : 0;
+    if (!store.paths.mainSrc) return;
+    if (v === 3 && prev !== 3) {
+      confirmLoudVirtualThru(
+        "Main Speakers",
+        () => {
+          if (store.paths.mainSrc) store.setParam(store.paths.mainSrc, 3);
+          lastMainSrc = 3;
+          setWaveSource(waveIdFromMainSrc(3), true);
+        },
+        () => {
+          mainSrcSel.value = String(prev);
+        }
+      );
+      return;
+    }
+    store.setParam(store.paths.mainSrc, v);
+    lastMainSrc = v;
+    setWaveSource(waveIdFromMainSrc(v), true);
+  });
+
   hp1SrcSel.addEventListener("change", () => {
     const v = Number(hp1SrcSel.value);
     const prev = store.paths.hp1Src ? Number(store.getVal(store.paths.hp1Src, 0)) : 0;
     if (!store.paths.hp1Src) return;
     if (v === 3 && prev !== 3) {
-      confirmHpVirtualThru(
+      confirmLoudVirtualThru(
+        "Headphones 1",
         () => {
           if (store.paths.hp1Src) store.setParam(store.paths.hp1Src, 3);
         },
@@ -289,13 +307,14 @@ export function createMasterDock(container, store) {
       return;
     }
 
+    const isGlobalMuted = Boolean(store.getVal(p.globalMute, 0));
     const mainVol = store.getVal(p.mainVol);
     if (typeof mainVol === "number") mainKnob.setValue(mainVol);
-    mainKnob.setMuted(Boolean(store.getVal(p.mainMute, 0)));
+    mainKnob.setMuted(Boolean(store.getVal(p.mainMute, 0)) || isGlobalMuted);
 
     const hp1Vol = store.getVal(p.hp1Vol);
     if (typeof hp1Vol === "number") hp1Knob.setValue(hp1Vol);
-    hp1Knob.setMuted(Boolean(store.getVal(p.hp1Mute, 0)));
+    hp1Knob.setMuted(Boolean(store.getVal(p.hp1Mute, 0)) || isGlobalMuted);
 
     const spk = store.getVal(p.speakerSel, 0);
     speakerBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.val) === spk));
@@ -314,7 +333,7 @@ export function createMasterDock(container, store) {
     btnRef.classList.toggle("active", isAtRef);
     btnRef.title = typeof refVol === "number" ? `Recall Reference Level (${Math.round(refVol)} dB)` : "Reference Level";
 
-    // Active Monitor Guard Strip (warns immediately if MUTE/DIM/MONO/M/S/TALK is left engaged)
+    // Active Monitor Guard Strip (warns immediately if GLOBAL MUTE/MUTE/DIM/MONO/M/S/TALK is left engaged)
     const isMuted = Boolean(store.getVal(p.mainMute, 0));
     const isDim = Boolean(store.getVal(p.dim, 0));
     const isMono = Boolean(store.getVal(p.mono, 0));
@@ -322,6 +341,7 @@ export function createMasterDock(container, store) {
     const isTalk = Boolean(store.getVal(p.talkback, 0));
     const dimDepth = store.getVal(p.dimAtten, -15);
     const guards = [];
+    if (isGlobalMuted) guards.push({ label: "GLOBAL MUTE", cls: "guard-danger", path: p.globalMute });
     if (isMuted) guards.push({ label: "MUTED", cls: "guard-danger", path: p.mainMute });
     if (isDim) guards.push({ label: `DIM ${Math.round(dimDepth)}dB`, cls: "guard-amber", path: p.dim });
     if (isMono) guards.push({ label: "MONO", cls: "guard-cyan", path: p.mono });
@@ -399,6 +419,7 @@ export function createMasterDock(container, store) {
     const k = pathKey(changedPath);
     const p = store.paths;
     const watchList = [
+      p.globalMute,
       p.mainVol,
       p.mainMute,
       p.dim,

@@ -93,6 +93,7 @@ const reduceTransQuery =
 
 let currentMacAccentCode = null;
 let systemReduceTransparency = Boolean(reduceTransQuery && reduceTransQuery.matches);
+let glassSchemeOverride = "auto"; // "auto" | "dark" | "light"
 
 function applyMacAccentVars() {
   const isLight = document.documentElement.dataset.glassScheme === "light";
@@ -108,6 +109,11 @@ function syncGlassTintAttr() {
       ? "tinted"
       : "clear";
   document.documentElement.dataset.glassTint = effective;
+}
+
+export function setLiquidGlassScheme(scheme = "auto") {
+  glassSchemeOverride = scheme === "light" || scheme === "dark" ? scheme : "auto";
+  syncGlassColorScheme();
 }
 
 export async function refreshSystemAccent() {
@@ -131,7 +137,12 @@ export async function refreshSystemAccent() {
 }
 
 function syncGlassColorScheme() {
-  const isLight = Boolean(colorSchemeQuery && colorSchemeQuery.matches);
+  const isLight =
+    glassSchemeOverride === "light"
+      ? true
+      : glassSchemeOverride === "dark"
+        ? false
+        : Boolean(colorSchemeQuery && colorSchemeQuery.matches);
   document.documentElement.dataset.glassScheme = isLight ? "light" : "dark";
   const theme = document.documentElement.dataset.theme;
   document.documentElement.dataset.lightUi =

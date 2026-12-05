@@ -42,7 +42,7 @@ export function createRoutingView(container, store) {
   container.innerHTML = `
     <div class="view-header">
       <div>
-        <h2 class="view-title">OUTPUT ROUTING</h2>
+        <h2 class="view-title">Output Routing</h2>
         <p class="view-subtitle">Route internal mixes &amp; virtual computer audio to physical outputs and Loopback</p>
       </div>
     </div>
@@ -188,7 +188,7 @@ export function createRoutingView(container, store) {
 
       <div class="routing-card outputs-trim-card">
         <div class="dock-header">
-          <span class="dock-title">PHYSICAL OUTPUT TRIM &amp; MUTE</span>
+          <span class="dock-title">Physical Output Trim &amp; Mute</span>
         </div>
         <div class="phys-out-grid" id="physOutGrid"></div>
       </div>
@@ -292,8 +292,9 @@ export function createRoutingView(container, store) {
       const vl = bodyEl.querySelector("#altTrimVal");
       const syncTrim = () => {
         const v = Number(store.getVal(altTrim, 0));
+        const clean = Math.abs(v) < 0.05 ? 0 : v;
         sl.value = String(v);
-        vl.textContent = v <= -128 ? "-∞ dB" : `${v.toFixed(1)} dB`;
+        vl.textContent = v <= -128 ? "-∞ dB" : `${clean.toFixed(1)} dB`;
       };
       sl.addEventListener("input", () => store.setParam(altTrim, Number(sl.value)));
       bind(altTrim, syncTrim);
@@ -315,24 +316,25 @@ export function createRoutingView(container, store) {
         item.innerHTML = `
           <div class="phys-out-top">
             <span class="micro-label phys-out-label"></span>
-            <button class="ms-btn mute-btn" id="pMute">MUTE</button>
+            <button class="ms-btn mute-btn phys-out-mute">MUTE</button>
           </div>
           <div class="phys-out-sl">
-            <input type="range" class="mini-slider" id="pVol" min="-128" max="0" step="1" />
-            <span class="comp-val" id="pVal">0 dB</span>
+            <input type="range" class="mini-slider phys-out-vol" min="-128" max="0" step="1" />
+            <span class="comp-val phys-out-val">0 dB</span>
           </div>
         `;
         item.querySelector(".phys-out-label").textContent = c.props?.name || `OUT ${idx + 1}`;
         physGrid.appendChild(item);
 
-        const btnM = item.querySelector("#pMute");
-        const slV = item.querySelector("#pVol");
-        const lblV = item.querySelector("#pVal");
+        const btnM = item.querySelector(".phys-out-mute");
+        const slV = item.querySelector(".phys-out-vol");
+        const lblV = item.querySelector(".phys-out-val");
         const syncOut = () => {
           btnM.classList.toggle("active", Boolean(store.getVal(mPath, 0)));
           const v = Number(store.getVal(vPath, 0));
-          slV.value = String(Math.round(v));
-          lblV.textContent = v <= -128 ? "-∞" : `${Math.round(v)} dB`;
+          const r = Math.round(v) === 0 ? 0 : Math.round(v);
+          slV.value = String(r);
+          lblV.textContent = v <= -128 ? "-∞" : `${r} dB`;
         };
         btnM.addEventListener("click", () => store.toggleParam(mPath));
         slV.addEventListener("input", () => store.setParam(vPath, Number(slV.value)));
@@ -367,7 +369,7 @@ export function createRoutingView(container, store) {
     cardEl.innerHTML = `
       <div class="lb-head-bar">
         <div class="lb-head-text">
-          <span class="dock-title">LOOPBACK — INPUTS ${lbA} + ${lbB}</span>
+          <span class="dock-title">Loopback — Inputs ${lbA} + ${lbB}</span>
           <span class="lb-sub-inline">Route internal computer playback alongside live inputs in OBS, Zoom, or your DAW</span>
         </div>
         ${hasVirtOut ? `
@@ -384,7 +386,8 @@ export function createRoutingView(container, store) {
 
     if (virtSel) {
       const virtVmOpts = store.getVm(virtPath)?.options;
-      const virtOpts = virtVmOpts?.length ? virtVmOpts : LB_VIRT_OUTS;
+      const hostPairCount = topo.pairs.filter((p) => p.group === "host").length || 3;
+      const virtOpts = virtVmOpts?.length ? virtVmOpts : LB_VIRT_OUTS.slice(0, Math.max(1, hostPairCount));
       virtOpts.forEach((o) => {
         const opt = document.createElement("option");
         opt.value = String(o.value);

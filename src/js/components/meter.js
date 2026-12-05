@@ -67,6 +67,10 @@ function updateChannel(disp, target, peak, holdUntil, rms, dt, now) {
 }
 
 function tickAllMeters(now) {
+  if (document.hidden) {
+    rafRunning = false;
+    return;
+  }
   const dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
 
@@ -75,6 +79,7 @@ function tickAllMeters(now) {
       activeMeters.delete(m);
       continue;
     }
+    if (m.el.offsetParent === null) continue;
     m._tick(dt, now);
   }
 
@@ -86,12 +91,18 @@ function tickAllMeters(now) {
 }
 
 function ensureRaf() {
-  if (!rafRunning) {
+  if (!rafRunning && !document.hidden) {
     rafRunning = true;
     lastFrameTime = performance.now();
     requestAnimationFrame(tickAllMeters);
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activeMeters.size > 0) {
+    ensureRaf();
+  }
+});
 
 function buildScale(scaleEl) {
   SCALE_POINTS.forEach((pt, idx) => {
@@ -352,10 +363,22 @@ export function createStereoMeter(container) {
       [st.dispL, st.peakL, st.holdL, st.rmsL] = updateChannel(st.dispL, st.targetL, st.peakL, st.holdL, st.rmsL, dt, now);
       [st.dispR, st.peakR, st.holdR, st.rmsR] = updateChannel(st.dispR, st.targetR, st.peakR, st.holdR, st.rmsR, dt, now);
 
-      drawBarsCanvas(canvas, ctx, [
-        { dispDb: st.dispL, peakDb: st.peakL, rmsDb: st.rmsL },
-        { dispDb: st.dispR, peakDb: st.peakR, rmsDb: st.rmsR },
-      ]);
+      const isSilent =
+        st.dispL <= METER_FLOOR_DB &&
+        st.dispR <= METER_FLOOR_DB &&
+        st.peakL <= METER_FLOOR_DB &&
+        st.peakR <= METER_FLOOR_DB &&
+        st.rmsL <= METER_FLOOR_DB &&
+        st.rmsR <= METER_FLOOR_DB;
+      const docDs = document.documentElement.dataset;
+      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}`;
+      if (!isSilent || st.lastIdleKey !== idleKey) {
+        drawBarsCanvas(canvas, ctx, [
+          { dispDb: st.dispL, peakDb: st.peakL, rmsDb: st.rmsL },
+          { dispDb: st.dispR, peakDb: st.peakR, rmsDb: st.rmsR },
+        ]);
+        st.lastIdleKey = isSilent ? idleKey : "";
+      }
 
       const curMax = Math.max(st.dispL, st.dispR);
       if (curMax >= st.readoutPeak || now > st.readoutHold) {
@@ -480,7 +503,16 @@ export function createMonoMeter(container, opts = {}) {
     _tick(dt, now) {
       [st.disp, st.peak, st.hold, st.rms] = updateChannel(st.disp, st.target, st.peak, st.hold, st.rms, dt, now);
 
-      drawBarsCanvas(canvas, ctx, [{ dispDb: st.disp, peakDb: st.peak, rmsDb: st.rms }]);
+      const isSilent =
+        st.disp <= METER_FLOOR_DB &&
+        st.peak <= METER_FLOOR_DB &&
+        st.rms <= METER_FLOOR_DB;
+      const docDs = document.documentElement.dataset;
+      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}`;
+      if (!isSilent || st.lastIdleKey !== idleKey) {
+        drawBarsCanvas(canvas, ctx, [{ dispDb: st.disp, peakDb: st.peak, rmsDb: st.rms }]);
+        st.lastIdleKey = isSilent ? idleKey : "";
+      }
 
       if (st.disp >= st.readoutPeak || now > st.readoutHold) {
         st.readoutPeak = st.disp;

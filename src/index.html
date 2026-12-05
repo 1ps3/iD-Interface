@@ -44,7 +44,7 @@
     <div class="full-view">
       <header class="topbar" data-tauri-drag-region>
         <div class="topbar-left">
-          <button type="button" id="brandModel" class="brand-model" title="Connected Audio Interface">NO DEVICE</button>
+          <button type="button" id="brandModel" class="brand-model" title="Connected Audio Interface"><span id="topbarDot" class="ui-status-dot" aria-hidden="true"></span><span id="brandModelLabel">No Device</span></button>
           <div class="topbar-telemetry">
             <button type="button" id="srPill" class="telemetry-pill telemetry-btn" title="Change Sample Rate">—</button>
             <button type="button" id="bufPill" class="telemetry-pill telemetry-btn" title="Change Buffer Size">—</button>
@@ -52,7 +52,7 @@
           </div>
         </div>
 
-        <nav class="top-nav-tabs" aria-label="Console Sections">
+        <nav class="top-nav-tabs" data-pill-key="top-nav" aria-label="Console Sections">
           <button class="nav-item active" data-tab="mixer">Mixer</button>
           <button class="nav-item" data-tab="preamps">Preamps</button>
           <button class="nav-item" data-tab="monitoring">Monitoring</button>

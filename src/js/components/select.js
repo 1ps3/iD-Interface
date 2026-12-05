@@ -24,7 +24,7 @@ function positionAndShowMenu(menu, anchorEl) {
   const minW = Math.max(rect.width, 132);
   menu.style.minWidth = `${Math.round(minW)}px`;
 
-  const menuRect = menu.getBoundingClientRect();
+  const initialRect = menu.getBoundingClientRect();
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const gap = 5;
@@ -33,17 +33,19 @@ function positionAndShowMenu(menu, anchorEl) {
   let openUp = false;
   const spaceBelow = vh - rect.bottom - gap - 10;
   const spaceAbove = rect.top - gap - 10;
-  if (menuRect.height > spaceBelow && spaceAbove > spaceBelow) {
+  if (initialRect.height > spaceBelow && spaceAbove > spaceBelow) {
     openUp = true;
-    const clampedH = Math.min(menuRect.height, Math.max(100, spaceAbove));
-    if (menuRect.height > spaceAbove) {
+    const clampedH = Math.min(initialRect.height, Math.max(100, spaceAbove));
+    if (initialRect.height > spaceAbove) {
       menu.style.maxHeight = `${Math.floor(clampedH)}px`;
     }
     top = Math.max(10, rect.top - gap - clampedH);
-  } else if (menuRect.height > spaceBelow) {
+  } else if (initialRect.height > spaceBelow) {
     menu.style.maxHeight = `${Math.max(100, Math.floor(spaceBelow))}px`;
   }
 
+  // Re-measure width after maxHeight so vertical scrollbar width is accounted for
+  const menuRect = menu.getBoundingClientRect();
   let left = rect.left;
   if (left + menuRect.width > vw - 10) {
     left = Math.max(10, rect.right - menuRect.width);
@@ -57,14 +59,20 @@ function positionAndShowMenu(menu, anchorEl) {
   activeAnchor = anchorEl;
   anchorEl.classList.add("select-open");
 
-  const selItem = menu.querySelector(".custom-select-opt.selected");
+  const selItem = menu.querySelector(".custom-select-opt.selected, .ui-menu-opt.selected");
   if (selItem) selItem.scrollIntoView({ block: "nearest" });
 
-  requestAnimationFrame(() => menu.classList.add("visible"));
+  requestAnimationFrame(() => {
+    if (!anchorEl.isConnected) {
+      closeCustomMenu();
+      return;
+    }
+    menu.classList.add("visible");
+  });
 }
 
 export function openCustomMenu(anchorEl, options, selectedValue, onSelect) {
-  if (!anchorEl || anchorEl.disabled) return;
+  if (!anchorEl || anchorEl.disabled || !anchorEl.isConnected) return;
   if (activeAnchor === anchorEl && activeMenu) {
     closeCustomMenu();
     return;
@@ -72,14 +80,17 @@ export function openCustomMenu(anchorEl, options, selectedValue, onSelect) {
   closeCustomMenu();
 
   const menu = document.createElement("div");
-  menu.className = "custom-select-menu";
+  menu.className = "ui-menu custom-select-menu";
   menu.setAttribute("role", "listbox");
 
   for (const o of options) {
     const item = document.createElement("button");
     item.type = "button";
-    item.className = "custom-select-opt";
-    if (String(o.value) === String(selectedValue)) item.classList.add("selected");
+    item.className = "ui-menu-opt custom-select-opt";
+    const isSel = String(o.value) === String(selectedValue);
+    if (isSel) item.classList.add("selected");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", isSel ? "true" : "false");
     if (o.disabled) item.disabled = true;
     item.textContent = o.name;
     item.addEventListener("mousedown", (e) => {
@@ -99,7 +110,7 @@ export function openCustomMenu(anchorEl, options, selectedValue, onSelect) {
 }
 
 function openMenuFor(selectEl) {
-  if (selectEl.disabled) return;
+  if (selectEl.disabled || !selectEl.isConnected) return;
   if (activeAnchor === selectEl && activeMenu) {
     closeCustomMenu();
     return;
@@ -107,15 +118,18 @@ function openMenuFor(selectEl) {
   closeCustomMenu();
 
   const menu = document.createElement("div");
-  menu.className = "custom-select-menu";
+  menu.className = "ui-menu custom-select-menu";
   menu.setAttribute("role", "listbox");
 
   const addOptionItem = (opt) => {
     if (opt.hidden) return;
     const item = document.createElement("button");
     item.type = "button";
-    item.className = "custom-select-opt";
-    if (opt.value === selectEl.value) item.classList.add("selected");
+    item.className = "ui-menu-opt custom-select-opt";
+    const isSel = opt.value === selectEl.value;
+    if (isSel) item.classList.add("selected");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", isSel ? "true" : "false");
     if (opt.disabled) item.disabled = true;
     item.textContent = opt.textContent;
     item.dataset.val = opt.value;
@@ -126,6 +140,10 @@ function openMenuFor(selectEl) {
     item.addEventListener("click", (e) => {
       e.stopPropagation();
       if (opt.disabled) return;
+      if (!selectEl.isConnected) {
+        closeCustomMenu();
+        return;
+      }
       const changed = selectEl.value !== opt.value;
       selectEl.value = opt.value;
       closeCustomMenu();
@@ -139,7 +157,7 @@ function openMenuFor(selectEl) {
   for (const child of Array.from(selectEl.children)) {
     if (child.tagName === "OPTGROUP") {
       const grpLabel = document.createElement("div");
-      grpLabel.className = "custom-select-group";
+      grpLabel.className = "ui-menu-group custom-select-group";
       grpLabel.textContent = child.label;
       menu.appendChild(grpLabel);
       for (const opt of Array.from(child.children)) {

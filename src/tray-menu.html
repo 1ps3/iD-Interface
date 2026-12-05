@@ -53,6 +53,9 @@
 
   <script type="module">
     import { applyThemeToDocument } from "./js/themes.js";
+    import { initStudioTactile } from "./js/components/tactile.js";
+
+    initStudioTactile();
 
     const { invoke } = window.__TAURI__.core;
     const { listen } = window.__TAURI__.event;

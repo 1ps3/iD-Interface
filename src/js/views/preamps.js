@@ -330,7 +330,7 @@ export function createPreampsView(container, store) {
   container.innerHTML = `
     <div class="view-header">
       <div>
-        <h2 class="view-title">PREAMPS &amp; DSP</h2>
+        <h2 class="view-title">Preamps &amp; DSP</h2>
         <p class="view-subtitle">Console Mic Preamps, Analogue Tone Suite, SmartGain &amp; Zero-Latency DSP</p>
       </div>
       <div class="smartgain-quick" id="smartGainBar"></div>
@@ -397,10 +397,10 @@ export function createPreampsView(container, store) {
 
     const linkEntries = analogChs
       .filter((_, i) => i % 2 === 0 && i + 1 < analogChs.length)
-      .map((ch) => {
+      .map((ch, pairIdx) => {
         const chPath = getChannelPath(ch.index);
         const linkPath = chPath ? store.findParamPath(chPath, "StereoLink") : null;
-        return linkPath ? { label: `LINK ${ch.num}+${ch.num + 1}`, linkPath } : null;
+        return linkPath ? { label: `LINK ${ch.num}+${ch.num + 1}`, linkPath, pairIdx } : null;
       })
       .filter(Boolean);
 
@@ -431,7 +431,31 @@ export function createPreampsView(container, store) {
     };
 
     linkEntries.forEach((l, i) => {
-      linkBtns[i]?.addEventListener("click", () => store.toggleParam(l.linkPath));
+      linkBtns[i]?.addEventListener("click", () => {
+        const next = store.getVal(l.linkPath, 0) ? 0 : 1;
+        store.setParam(l.linkPath, next);
+        if (store.paths.mixer) {
+          const bus0Path = [...store.paths.mixer, 0];
+          const mixPairPath = store.findChildPath(bus0Path, (c) => c.tag === "Pair" && c.props?.index === l.pairIdx);
+          if (mixPairPath) {
+            const mixLinkP = store.findParamPath(mixPairPath, "StereoLink");
+            const ch0 = store.findChildPath(mixPairPath, (c) => c.tag === "Channel" && c.props?.index === 0);
+            const ch1 = store.findChildPath(mixPairPath, (c) => c.tag === "Channel" && c.props?.index === 1);
+            if (mixLinkP) store.setParam(mixLinkP, next);
+            if (ch0 && ch1) {
+              if (next === 1) {
+                const v0 = store.getVal(store.findParamPath(ch0, "Vol"), 0);
+                store.setParam(store.findParamPath(ch1, "Vol"), v0);
+                store.setParam(store.findParamPath(ch0, "Pan"), -64);
+                store.setParam(store.findParamPath(ch1, "Pan"), 64);
+              } else {
+                store.setParam(store.findParamPath(ch0, "Pan"), 0);
+                store.setParam(store.findParamPath(ch1, "Pan"), 0);
+              }
+            }
+          }
+        }
+      });
       bind(l.linkPath, syncSg);
     });
     armEntries.forEach((e, i) => {
@@ -479,62 +503,62 @@ export function createPreampsView(container, store) {
           <span class="preamp-ch-name">${label}</span>
         </div>
         <div class="preamp-head-btns">
-          <button class="mini-pill-btn danger-active" id="btn48v">48V</button>
-          <button class="mini-pill-btn" id="btnPol">Ø</button>
-          <button class="mini-pill-btn danger-active" id="btnMute">MUTE</button>
+          <button class="mini-pill-btn danger-active" data-role="btn48v">48V</button>
+          <button class="mini-pill-btn" data-role="btnPol">Ø</button>
+          <button class="mini-pill-btn danger-active" data-role="btnMute">MUTE</button>
         </div>
       </div>
 
       <div class="preamp-main-row">
-        <div class="preamp-meter-slot" id="inMeter"></div>
+        <div class="preamp-meter-slot"></div>
 
         <div class="preamp-knobs-col">
           <div class="preamp-knob-row">
             <div class="preamp-knob-box">
-              <div class="preamp-gain-knob" id="gainKnob"></div>
+              <div class="preamp-gain-knob"></div>
               <span class="micro-label">GAIN</span>
             </div>
             ${showTrim ? `
             <div class="preamp-knob-box">
-              <div class="preamp-trim-knob" id="trimKnob"></div>
+              <div class="preamp-trim-knob"></div>
               <span class="micro-label">TRIM</span>
             </div>` : ""}
           </div>
 
           <div class="preamp-hpf-row">
-            <button class="mini-pill-btn green-active" id="btnHpf">V-HPF</button>
-            <input type="range" class="mini-slider" id="hpfSlider" min="20" max="250" step="1" />
-            <span class="hpf-freq-val" id="hpfVal">100 Hz</span>
+            <button class="mini-pill-btn green-active" data-role="btnHpf">V-HPF</button>
+            <input type="range" class="mini-slider" data-role="hpfSlider" min="20" max="250" step="1" />
+            <span class="hpf-freq-val" data-role="hpfVal">100 Hz</span>
           </div>
         </div>
 
         <div class="tone-suite-col">
           <span class="micro-label">TONE</span>
           <div class="insp-tone-top">
-            <button class="tone-btn tone-glow" id="btnGlow">GLOW</button>
-            <button class="tone-btn tone-hmx" id="btnHmx">HMX</button>
-            <button class="tone-btn tone-lift" id="btnAir">LIFT</button>
+            <button class="tone-btn tone-glow" data-role="btnGlow">GLOW</button>
+            <button class="tone-btn tone-hmx" data-role="btnHmx">HMX</button>
+            <button class="tone-btn tone-lift" data-role="btnAir">LIFT</button>
           </div>
           <span class="micro-label">ORBIT</span>
-          <div class="orbit-btn-row" id="impSeg">
+          <div class="orbit-btn-row" data-role="impSeg">
             ${IMP_OPTIONS.map((o) => `<button class="orbit-btn ${o.cls}" data-val="${o.value}">${o.name}</button>`).join("")}
           </div>
           <div class="orbit-row">
-            <button class="mini-pill-btn green-active" id="btnApfOn" title="Toggle V-Phase">V-PHASE</button>
-            <input type="range" class="mini-slider" id="apfSlider" min="0" max="180" step="1" />
-            <span class="hpf-freq-val" id="apfVal">90°</span>
+            <button class="mini-pill-btn green-active" data-role="btnApfOn" title="Toggle V-Phase">V-PHASE</button>
+            <input type="range" class="mini-slider" data-role="apfSlider" min="0" max="180" step="1" />
+            <span class="hpf-freq-val" data-role="apfVal">90°</span>
           </div>
         </div>
       </div>
     `;
 
-    const meter = createMonoMeter(card.querySelector("#inMeter"), {
+    const meter = createMonoMeter(card.querySelector(".preamp-meter-slot"), {
       scaleSide: "left",
       frameless: true,
     });
     inputMeters.push(meter);
 
-    const gainKnob = createKnob(card.querySelector("#gainKnob"), {
+    const gainKnob = createKnob(card.querySelector(".preamp-gain-knob"), {
       min: 0,
       max: 75,
       muteAtMin: false,
@@ -548,7 +572,7 @@ export function createPreampsView(container, store) {
     bind(gainPath, (v) => gainKnob.setValue(v));
 
     if (showTrim && trimPath) {
-      const trimKnob = createKnob(card.querySelector("#trimKnob"), {
+      const trimKnob = createKnob(card.querySelector(".preamp-trim-knob"), {
         min: 0,
         max: 15,
         muteAtMin: false,
@@ -571,15 +595,14 @@ export function createPreampsView(container, store) {
       sync();
     };
 
-    wireToggle("#btn48v", p48Path);
-    wireToggle("#btnPol", polPath);
-    wireToggle("#btnMute", mutePath);
-    wireToggle("#btnLink", linkPath);
+    wireToggle('[data-role="btn48v"]', p48Path);
+    wireToggle('[data-role="btnPol"]', polPath);
+    wireToggle('[data-role="btnMute"]', mutePath);
 
     // HPF Enable + Frequency slider (faded when OFF, touching slider auto-enables)
-    const btnHpf = card.querySelector("#btnHpf");
-    const hpfSlider = card.querySelector("#hpfSlider");
-    const hpfVal = card.querySelector("#hpfVal");
+    const btnHpf = card.querySelector('[data-role="btnHpf"]');
+    const hpfSlider = card.querySelector('[data-role="hpfSlider"]');
+    const hpfVal = card.querySelector('[data-role="hpfVal"]');
     const syncHpfEn = () => {
       const on = Boolean(store.getVal(hpfEnPath, 0));
       btnHpf.classList.toggle("active", on);
@@ -607,9 +630,9 @@ export function createPreampsView(container, store) {
     syncHpf();
 
     // TONE: GLOW (HMX + LIFT together), HMX, LIFT
-    const btnGlow = card.querySelector("#btnGlow");
-    const btnHmx = card.querySelector("#btnHmx");
-    const btnAir = card.querySelector("#btnAir");
+    const btnGlow = card.querySelector('[data-role="btnGlow"]');
+    const btnHmx = card.querySelector('[data-role="btnHmx"]');
+    const btnAir = card.querySelector('[data-role="btnAir"]');
     const syncTone = () => {
       const hmxOn = Boolean(store.getVal(hmxPath, 0));
       const liftOn = Boolean(store.getVal(airPath, 0));
@@ -630,7 +653,7 @@ export function createPreampsView(container, store) {
     syncTone();
 
     // ORBIT Impedance buttons
-    const impBtns = Array.from(card.querySelectorAll("#impSeg .orbit-btn"));
+    const impBtns = Array.from(card.querySelectorAll('[data-role="impSeg"] .orbit-btn'));
     const syncImp = () => {
       const v = store.getVal(impPath, 0);
       impBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.val) === v));
@@ -640,9 +663,9 @@ export function createPreampsView(container, store) {
     syncImp();
 
     // V-PHASE On/Off (11=OFF <-> 13=ON) + faded slider when OFF (touching slider auto-enables)
-    const btnApfOn = card.querySelector("#btnApfOn");
-    const apfSlider = card.querySelector("#apfSlider");
-    const apfVal = card.querySelector("#apfVal");
+    const btnApfOn = card.querySelector('[data-role="btnApfOn"]');
+    const apfSlider = card.querySelector('[data-role="apfSlider"]');
+    const apfVal = card.querySelector('[data-role="apfVal"]');
     const syncApfType = () => {
       const on = store.getVal(apfTypePath, 11) !== 11;
       btnApfOn.classList.toggle("active", on);
@@ -696,6 +719,8 @@ export function createPreampsView(container, store) {
     const eqPath = store.findChildPath(chPath, (c) => c.tag === "EQ");
     const compPath = store.findChildPath(chPath, (c) => c.tag === "Compressor");
     const orderPath = store.findParamPath(chPath, "DspOrder");
+    const recFxPath = store.findParamPath(chPath, "RecSrc");
+    const recFxEditable = recFxPath ? store.isEditable(recFxPath) : false;
 
     const eqBypsPath = eqPath ? store.findParamPath(eqPath, "eqByps") : null;
     const compBypsPath = compPath ? store.findParamPath(compPath, "byps") : null;
@@ -736,7 +761,8 @@ export function createPreampsView(container, store) {
         </div>
         <div class="dsp-head-right">
           ${dspEditable ? "" : `<span class="dsp-lock-pill">DSP UNAVAILABLE AT ${escapeHtml(srLabel)} · SWITCH TO ≤ 96 kHz</span>`}
-          <div class="seg-group" id="dspOrderSeg">
+          ${recFxPath ? `<button type="button" class="mini-pill-btn" id="btnDspRecFx" title="Print EQ &amp; Compressor to USB DAW recording input" ${recFxEditable ? "" : "disabled"}>REC FX</button>` : ""}
+          <div class="seg-group" id="dspOrderSeg" data-pill-key="dsp-order">
             <button class="seg-btn" data-val="0">EQ → COMP</button>
             <button class="seg-btn" data-val="1">COMP → EQ</button>
           </div>
@@ -747,7 +773,7 @@ export function createPreampsView(container, store) {
         <!-- LEFT: FLAGSHIP 4-BAND PARAMETRIC EQ -->
         <div class="dsp-card eq-card">
           <div class="dsp-card-head">
-            <span class="dock-title">4-BAND PARAMETRIC EQ</span>
+            <span class="dock-title">4-Band Parametric EQ</span>
             <div class="dsp-card-actions">
               <button class="mini-pill-btn dsp-preset-action-btn" id="btnEqSaveCustom" title="Save current EQ curve as a custom preset" hidden ${dspEditable ? "" : "disabled"}>SAVE</button>
               <button class="mini-pill-btn dsp-preset-action-btn dsp-del-btn" id="btnEqDelCustom" title="Delete selected custom EQ preset" hidden ${dspEditable ? "" : "disabled"}>DEL</button>
@@ -843,7 +869,7 @@ export function createPreampsView(container, store) {
         <!-- RIGHT: FLAGSHIP COMPRESSOR + TRANSFER CURVE OLED -->
         <div class="dsp-card comp-card">
           <div class="dsp-card-head">
-            <span class="dock-title">COMPRESSOR</span>
+            <span class="dock-title">Compressor</span>
             <div class="dsp-card-actions">
               <button class="mini-pill-btn dsp-preset-action-btn" id="btnCompSaveCustom" title="Save current Compressor settings as a custom preset" hidden ${dspEditable ? "" : "disabled"}>SAVE</button>
               <button class="mini-pill-btn dsp-preset-action-btn dsp-del-btn" id="btnCompDelCustom" title="Delete selected custom Compressor preset" hidden ${dspEditable ? "" : "disabled"}>DEL</button>
@@ -919,9 +945,23 @@ export function createPreampsView(container, store) {
     bindDsp(orderPath, syncOrder);
     syncOrder();
 
+    const btnRecFx = dspPanel.querySelector("#btnDspRecFx");
+    if (btnRecFx && recFxPath) {
+      const syncRecFx = () => btnRecFx.classList.toggle("active", Boolean(store.getVal(recFxPath, 0)));
+      btnRecFx.addEventListener("click", () => recFxEditable && store.toggleParam(recFxPath));
+      bindDsp(recFxPath, syncRecFx);
+      syncRecFx();
+    }
+
     // --- 4-BAND PARAMETRIC EQ LOGIC ---
     const curBand = () => bandRefs[selectedEqBand] || bandRefs[0];
     const isEqActive = () => dspEditable && !store.getVal(eqBypsPath, 1);
+    const ensureBandActive = (b, idx) => {
+      if (b?.t && Number(store.getVal(b.t, 11)) === 11) {
+        const defT = (EQ_DEFAULT_BANDS[idx] || EQ_DEFAULT_BANDS[1]).t;
+        store.setParam(b.t, defT);
+      }
+    };
     const ensureEqEngaged = () => {
       if (dspEditable && eqBypsPath && store.getVal(eqBypsPath, 1)) {
         store.setParam(eqBypsPath, 0);
@@ -983,8 +1023,9 @@ export function createPreampsView(container, store) {
       onChange: (v) => {
         const b = curBand();
         if (b && dspEditable) {
+          ensureBandActive(b, selectedEqBand);
           ensureEqEngaged();
-          store.setParam(b.f, Math.round(v), { silent: true });
+          store.setParam(b.f, Math.round(v));
           scheduleDrawEq();
         }
       },
@@ -1001,8 +1042,9 @@ export function createPreampsView(container, store) {
       onChange: (v) => {
         const b = curBand();
         if (b && dspEditable) {
+          ensureBandActive(b, selectedEqBand);
           ensureEqEngaged();
-          store.setParam(b.g, Math.round(v * 10) / 10, { silent: true });
+          store.setParam(b.g, Math.round(v * 10) / 10);
           scheduleDrawEq();
         }
       },
@@ -1015,8 +1057,9 @@ export function createPreampsView(container, store) {
       onChange: (v) => {
         const b = curBand();
         if (b && dspEditable) {
+          ensureBandActive(b, selectedEqBand);
           ensureEqEngaged();
-          store.setParam(b.q, Math.round(v * 10) / 10, { silent: true });
+          store.setParam(b.q, Math.round(v * 10) / 10);
           scheduleDrawEq();
         }
       },
@@ -1036,7 +1079,9 @@ export function createPreampsView(container, store) {
         e.stopPropagation();
         selectEqBand(idx);
         if (!dspEditable) return;
+        ensureBandActive(b, idx);
         ensureEqEngaged();
+        syncSelectedEqBand();
         draggingEqIdx = idx;
         dragRect = eqSvg.getBoundingClientRect();
         g.setPointerCapture(e.pointerId);
@@ -1047,8 +1092,8 @@ export function createPreampsView(container, store) {
         const sy = ((e.clientY - dragRect.top) / dragRect.height) * 150;
         const nf = Math.round(xToFreq(sx));
         const ng = Math.round(yToDb(sy) * 10) / 10;
-        store.setParam(b.f, nf, { silent: true });
-        store.setParam(b.g, ng, { silent: true });
+        store.setParam(b.f, nf);
+        store.setParam(b.g, ng);
         kEqFreq.setValue(nf);
         kEqGain.setValue(ng);
         scheduleDrawEq();
@@ -1068,10 +1113,11 @@ export function createPreampsView(container, store) {
           e.preventDefault();
           e.stopPropagation();
           selectEqBand(idx);
+          ensureBandActive(b, idx);
           ensureEqEngaged();
           const curQ = Number(store.getVal(b.q, 1));
           const nextQ = Math.max(0.5, Math.min(12, Math.round((curQ + (e.deltaY < 0 ? 0.3 : -0.3)) * 10) / 10));
-          store.setParam(b.q, nextQ, { silent: true });
+          store.setParam(b.q, nextQ);
           kEqQ.setValue(nextQ);
           scheduleDrawEq();
         },
@@ -1295,7 +1341,14 @@ export function createPreampsView(container, store) {
       dspPanel.querySelector(".eq-card .preamp-eq-deck")?.classList.toggle("is-bypassed", faded);
       syncSelectedEqBand();
     };
-    btnEqOn.addEventListener("click", () => dspEditable && store.toggleParam(eqBypsPath));
+    btnEqOn.addEventListener("click", () => {
+      if (!dspEditable) return;
+      const turningOn = Boolean(store.getVal(eqBypsPath, 1));
+      if (turningOn && bandRefs.every((b) => Number(store.getVal(b.t, 11)) === 11)) {
+        bandRefs.forEach((b, idx) => ensureBandActive(b, idx));
+      }
+      store.toggleParam(eqBypsPath);
+    });
     bindDsp(eqBypsPath, syncEqOn);
     bandRefs.forEach((b) => [b.t, b.f, b.g, b.q].forEach((p) => bindDsp(p, syncSelectedEqBand)));
     syncEqOn();
@@ -1358,7 +1411,9 @@ export function createPreampsView(container, store) {
       compKnee.classList.toggle("bypassed", !active);
 
       const rStr = String(Math.round(rat));
-      compReadout.textContent = `THRESH ${Math.round(th)}dB · ${rStr}:1 · +${mk.toFixed(1)}dB`;
+      const cleanTh = Math.round(th) === 0 ? 0 : Math.round(th);
+      const cleanMk = Math.abs(mk) < 0.05 ? 0 : mk;
+      compReadout.textContent = `THRESH ${cleanTh}dB · ${rStr}:1 · +${cleanMk.toFixed(1)}dB`;
       if (selCompPreset && compKnobMap.size > 0) {
         const cur = {};
         for (const [name, entry] of compKnobMap.entries()) {
@@ -1417,13 +1472,13 @@ export function createPreampsView(container, store) {
       unit.className = "insp-knob-unit";
       unit.innerHTML = `
         <span class="micro-label">${sp.label}</span>
-        <div class="preamp-comp-knob" id="pck"></div>
+        <div class="preamp-comp-knob"></div>
         <span class="knob-sub-unit">${sp.sub}</span>
       `;
       compGrid.appendChild(unit);
 
       const rawInit = p ? Number(store.getVal(p, sp.defaultVal / (sp.scale || 1))) : sp.defaultVal / (sp.scale || 1);
-      const knob = createKnob(unit.querySelector("#pck"), {
+      const knob = createKnob(unit.querySelector(".preamp-comp-knob"), {
         min: sp.min,
         max: sp.max,
         muteAtMin: false,
@@ -1440,7 +1495,7 @@ export function createPreampsView(container, store) {
         onChange: (v) => {
           if (!p || !dspEditable) return;
           ensureCompEngaged();
-          store.setParam(p, sp.scale ? v / sp.scale : v, { silent: true });
+          store.setParam(p, sp.scale ? v / sp.scale : v);
           drawCompTransfer();
         },
       });
@@ -1470,7 +1525,7 @@ export function createPreampsView(container, store) {
       if (!draggingKnee || !kneeRect || !threshPath) return;
       const sx = ((e.clientX - kneeRect.left) / kneeRect.width) * 280;
       const nextTh = Math.round(cxToDb(sx));
-      store.setParam(threshPath, nextTh, { silent: true });
+      store.setParam(threshPath, nextTh);
       compKnobMap.get("Threshold")?.knob.setValue(nextTh);
       drawCompTransfer();
     });
@@ -1707,9 +1762,10 @@ export function createPreampsView(container, store) {
     }
     if (grBarEl && grValEl) {
       const gr = mf.comp_gr?.[selectedDspCh] ?? 0;
-      const pct = Math.min(100, (Math.abs(gr) / 20) * 100);
+      const cleanGr = Math.abs(gr) < 0.05 ? 0 : gr;
+      const pct = Math.min(100, (Math.abs(cleanGr) / 20) * 100);
       grBarEl.style.width = `${pct.toFixed(1)}%`;
-      grValEl.textContent = `${gr.toFixed(1)} dB`;
+      grValEl.textContent = `${cleanGr.toFixed(1)} dB`;
     }
   });
 

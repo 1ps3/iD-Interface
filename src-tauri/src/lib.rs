@@ -2,17 +2,18 @@ mod direct_usb;
 mod valuetree;
 
 use direct_usb::{
-    build_direct_context_for_device, is_driver_dll_available, load_boot_state,
-    poll_hardware_events, poll_hardware_meters, poll_watched_front_panel, save_boot_state,
-    write_fn_key_mode, write_param_batch_to_hardware, BackendInfo, BackendMode,
-    DirectUsbSettings, TusbApi, UsbDeviceInfo,
+    build_direct_context_for_device, collect_mixer_relatch_targets, is_driver_dll_available,
+    load_boot_state, poll_hardware_events, poll_hardware_meters, poll_watched_front_panel,
+    read_hardware_serial, relatch_mixer_slice, save_boot_state, write_fn_key_mode,
+    write_param_batch_to_hardware, BackendInfo, BackendMode, DirectUsbSettings, TusbApi,
+    UsbDeviceInfo,
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -37,6 +38,21 @@ const HANDSHAKE: [u8; 90] = [
 ];
 
 const DEFAULT_HP1_VOL_PATH: [usize; 6] = [0, 1, 3, 3, 16, 1];
+static CONFIG_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn schedule_debounced_config_save(store: Arc<Mutex<AdmStore>>) {
+    let gen = CONFIG_SAVE_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if CONFIG_SAVE_GEN.load(Ordering::Relaxed) != gen {
+            return;
+        }
+        let mut st = store.lock().await;
+        if CONFIG_SAVE_GEN.load(Ordering::Relaxed) == gen {
+            st.save_current_config();
+        }
+    });
+}
 
 #[derive(Debug, Clone)]
 struct OutboundPropertyChange {
@@ -101,6 +117,20 @@ struct DeviceProfileConfig {
     direct_usb: DirectUsbSettings,
     custom_fn_mode: CustomFnMode,
     nickname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_session_tree: Option<ValueTreeNode>,
+}
+
+fn compact_tree_for_persistence(tree: &ValueTreeNode) -> ValueTreeNode {
+    let mut clone = tree.clone();
+    if let Some(dev) = clone.get_path_mut(&[0, 0]) {
+        for child in &mut dev.children {
+            if child.tag == "VMs" {
+                child.children.clear();
+            }
+        }
+    }
+    clone
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,27 +164,59 @@ fn load_config(path: &Option<PathBuf>) -> PersistedConfig {
     let Some(p) = path else {
         return PersistedConfig::default();
     };
-    std::fs::read_to_string(p)
+    if let Some(cfg) = std::fs::read_to_string(p)
         .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        return cfg;
+    }
+    let bak = p.with_extension("json.bak");
+    std::fs::read_to_string(&bak)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
 fn save_config(path: &Option<PathBuf>, cfg: &PersistedConfig) {
+    use std::io::Write;
     let Some(p) = path else { return };
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        // Write to a temp file and atomically rename over config.json so a crash or power loss
-        // mid-write can never leave a truncated file (which would silently reset every setting).
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, p).is_ok() {
+    let Ok(json) = serde_json::to_string_pretty(cfg) else {
+        return;
+    };
+    let tmp = p.with_extension("json.tmp");
+    let bak = p.with_extension("json.bak");
+    let wrote_ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+
+    if !wrote_ok {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if p.exists() {
+        let _ = std::fs::copy(p, &bak);
+    }
+    for attempt in 0..4 {
+        if std::fs::rename(&tmp, p).is_ok() {
             return;
         }
-        let _ = std::fs::remove_file(&tmp);
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    if !p.exists() {
         let _ = std::fs::write(p, json);
     }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 fn find_child_idx(node: &ValueTreeNode, pred: impl Fn(&ValueTreeNode) -> bool) -> Option<usize> {
@@ -229,6 +291,7 @@ impl AdmStore {
             }
         }
         let custom_fn_mode = cfg.custom_fn_mode;
+        let prev_ref = cfg.direct_usb.prev_main_vol_before_ref;
         Self {
             connected: false,
             root: None,
@@ -261,7 +324,7 @@ impl AdmStore {
             mid_side_path: None,
             global_mute_path: None,
             dsp_bypass_paths: Vec::new(),
-            prev_main_vol_before_ref: None,
+            prev_main_vol_before_ref: prev_ref,
             last_fn_active: None,
             last_fn_scene_trigger: None,
             last_direct_trees: HashMap::new(),
@@ -277,7 +340,14 @@ impl AdmStore {
     }
 
     fn save_current_config(&mut self) {
+        CONFIG_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
+        self.config.direct_usb.prev_main_vol_before_ref = self.prev_main_vol_before_ref;
         if !self.active_device_id.is_empty() {
+            let saved_tree = if self.config.backend_mode == BackendMode::DirectUsb {
+                self.root.as_ref().map(compact_tree_for_persistence)
+            } else {
+                None
+            };
             let entry = self
                 .config
                 .devices
@@ -285,8 +355,21 @@ impl AdmStore {
                 .or_default();
             entry.direct_usb = self.config.direct_usb.clone();
             entry.custom_fn_mode = self.custom_fn_mode;
+            if let Some(t) = saved_tree {
+                entry.saved_session_tree = Some(t);
+            }
         }
         save_config(&self.config_path, &self.config);
+    }
+
+    fn active_saved_session_tree(&self) -> Option<ValueTreeNode> {
+        if self.active_device_id.is_empty() {
+            return None;
+        }
+        self.config
+            .devices
+            .get(&self.active_device_id)
+            .and_then(|e| e.saved_session_tree.clone())
     }
 
     fn switch_active_device_profile(&mut self, device_id: &str) {
@@ -297,13 +380,18 @@ impl AdmStore {
         // in-memory mixer_vols / mixer_pans / comp_blend.
         if self.active_device_id == device_id && self.config.devices.contains_key(device_id) {
             self.config.selected_device_id = Some(device_id.to_string());
-            self.prev_main_vol_before_ref = None;
             self.last_fn_active = None;
             self.save_current_config();
             return;
         }
         // Save outgoing active device state into its per-device profile slot
         if !self.active_device_id.is_empty() && self.active_device_id != device_id {
+            self.config.direct_usb.prev_main_vol_before_ref = self.prev_main_vol_before_ref;
+            let saved_tree = if self.config.backend_mode == BackendMode::DirectUsb {
+                self.root.as_ref().map(compact_tree_for_persistence)
+            } else {
+                None
+            };
             let prev_entry = self
                 .config
                 .devices
@@ -311,6 +399,9 @@ impl AdmStore {
                 .or_default();
             prev_entry.direct_usb = self.config.direct_usb.clone();
             prev_entry.custom_fn_mode = self.custom_fn_mode;
+            if let Some(t) = saved_tree {
+                prev_entry.saved_session_tree = Some(t);
+            }
         }
 
         let is_first_migration = self.config.devices.is_empty() && self.config.direct_usb.initialized;
@@ -324,6 +415,7 @@ impl AdmStore {
                 direct_usb: self.config.direct_usb.clone(),
                 custom_fn_mode: self.custom_fn_mode,
                 nickname: String::new(),
+                saved_session_tree: None,
             };
             self.config.devices.insert(device_id.to_string(), migrated);
         } else {
@@ -338,7 +430,7 @@ impl AdmStore {
 
         self.active_device_id = device_id.to_string();
         self.config.selected_device_id = Some(device_id.to_string());
-        self.prev_main_vol_before_ref = None;
+        self.prev_main_vol_before_ref = self.config.direct_usb.prev_main_vol_before_ref;
         self.last_fn_active = None;
         self.save_current_config();
     }
@@ -383,12 +475,13 @@ impl AdmStore {
             .collect()
     }
 
-    fn record_engine_setting(&mut self, path: &[usize], value: &JuceVar) {
+    fn record_engine_setting(&mut self, path: &[usize], value: &JuceVar) -> bool {
         // Keep ADM settings owned by ADM and Direct USB settings owned by Direct USB.
         if self.config.backend_mode != BackendMode::DirectUsb || self.pending_switch_id.is_some() {
-            return;
+            return false;
         }
         let mut dirty = false;
+        let mut soft_dirty = false;
         if let Some(v) = value.as_i64().map(|n| n as i32) {
             let d = &mut self.config.direct_usb;
             if self.sr_path.as_deref() == Some(path) && d.sample_rate != Some(v) {
@@ -428,19 +521,40 @@ impl AdmStore {
             } else if self.ref_vol_path.as_deref() == Some(path) && (d.ref_vol - f).abs() > 1e-4 {
                 d.ref_vol = f;
                 dirty = true;
+            } else if self.main_vol_path.as_deref() == Some(path) {
+                // If user manually turns Main Volume away from Ref Level while RefLevel is active,
+                // clear the stale pre-Ref snapshot so the next Fn press doesn't jump unexpectedly.
+                let ref_target = d.ref_vol;
+                if self.prev_main_vol_before_ref.is_some() && (f - ref_target).abs() > 0.25 {
+                    self.prev_main_vol_before_ref = None;
+                    d.prev_main_vol_before_ref = None;
+                    soft_dirty = true;
+                }
+            } else {
+                // Any continuous hardware parameter change (Preamp Gain/Trim/HPF/EQ/Comp/RoomTune/Output Vol)
+                // should also trigger a debounced session-tree save so PC restarts preserve the full desk.
+                soft_dirty = true;
             }
+        } else if value.as_i64().is_some() && !dirty {
+            soft_dirty = true;
         }
 
         // Persist software-only mixer/routing/DSP states that hardware registers don't store independently
-        // (StereoLink on Mixer & Output Router, Mixer Channel Mute + pre-mute Vol/Pan, EQ Bypass, Polarity,
-        // Comp pre-bypass Blend, Main Src, Loopback VirtOut).
+        // (Bus Master Vol, StereoLink on Mixer/Inputs/Output Router, Mixer Channel Mute + Vol/Pan, EQ Bypass,
+        // Polarity, Comp pre-bypass Blend, Reverb, FpMtrSrc, Main Src, Loopback VirtOut).
         enum SoftUpdate {
+            FpMtrSrc(i32),
+            BusVol(u8, f64),
+            ReverbDecay(f64),
+            ReverbDamping(f64),
+            ReverbBlend(f64),
             MixerLink(String, i32),
             MixerMute(String, i32, Option<f64>, Option<i32>),
             MixerVol(String, f64),
             MixerPan(String, i32),
             OutRouterLink(usize, i32),
             LbVirtOut(i32),
+            InputStereoLink(u8, i32),
             EqBypass(u8, i32),
             InputPolarity(u8, i32),
             CompBlend(u8, f64),
@@ -466,7 +580,22 @@ impl AdmStore {
             let param_name = leaf.props.get("name").and_then(|v| v.as_str())?;
 
             match section {
+                "System" => {
+                    if rel.len() == 2 && param_name == "FpMtrSrc" {
+                        return Some(SoftUpdate::FpMtrSrc(value.as_i64()? as i32));
+                    }
+                    None
+                }
                 "Mixer" => {
+                    if rel.len() == 3 && rel[1].0.tag == "Mix" {
+                        match param_name {
+                            "Vol" => return Some(SoftUpdate::BusVol(rel[1].1 as u8, value.as_f64()?)),
+                            "Decay" if rel[1].1 == 3 => return Some(SoftUpdate::ReverbDecay(value.as_f64()?)),
+                            "Damping" if rel[1].1 == 3 => return Some(SoftUpdate::ReverbDamping(value.as_f64()?)),
+                            "Blend" if rel[1].1 == 3 => return Some(SoftUpdate::ReverbBlend(value.as_f64()?)),
+                            _ => return None,
+                        }
+                    }
                     if rel.len() < 4 || rel[1].0.tag != "Mix" || rel[2].0.tag != "Pair" {
                         return None;
                     }
@@ -556,6 +685,9 @@ impl AdmStore {
                     if rel.len() == 3 && param_name == "plrty" {
                         return Some(SoftUpdate::InputPolarity(ch, value.as_i64()? as i32));
                     }
+                    if rel.len() == 3 && param_name == "StereoLink" {
+                        return Some(SoftUpdate::InputStereoLink(ch, value.as_i64()? as i32));
+                    }
                     if rel.len() == 4 && rel[2].0.tag == "EQ" && param_name == "eqByps" {
                         return Some(SoftUpdate::EqBypass(ch, value.as_i64()? as i32));
                     }
@@ -577,6 +709,36 @@ impl AdmStore {
         if let Some(upd) = soft_update {
             let d = &mut self.config.direct_usb;
             match upd {
+                SoftUpdate::FpMtrSrc(v) => {
+                    if d.fp_mtr_src != Some(v) {
+                        d.fp_mtr_src = Some(v);
+                        dirty = true;
+                    }
+                }
+                SoftUpdate::BusVol(bus, f) => {
+                    if d.bus_vols.get(&bus).map(|&cur| (cur - f).abs() > 1e-4).unwrap_or(true) {
+                        d.bus_vols.insert(bus, f);
+                        soft_dirty = true;
+                    }
+                }
+                SoftUpdate::ReverbDecay(f) => {
+                    if d.reverb_decay.map(|cur| (cur - f).abs() > 1e-4).unwrap_or(true) {
+                        d.reverb_decay = Some(f);
+                        soft_dirty = true;
+                    }
+                }
+                SoftUpdate::ReverbDamping(f) => {
+                    if d.reverb_damping.map(|cur| (cur - f).abs() > 1e-2).unwrap_or(true) {
+                        d.reverb_damping = Some(f);
+                        soft_dirty = true;
+                    }
+                }
+                SoftUpdate::ReverbBlend(f) => {
+                    if d.reverb_blend.map(|cur| (cur - f).abs() > 1e-4).unwrap_or(true) {
+                        d.reverb_blend = Some(f);
+                        soft_dirty = true;
+                    }
+                }
                 SoftUpdate::MixerLink(k, v) => {
                     if d.mixer_links.get(&k).copied() != Some(v) {
                         d.mixer_links.insert(k, v);
@@ -596,10 +758,16 @@ impl AdmStore {
                     dirty = true;
                 }
                 SoftUpdate::MixerVol(k, f) => {
-                    d.mixer_vols.insert(k, f);
+                    if d.mixer_vols.get(&k).map(|&cur| (cur - f).abs() > 1e-4).unwrap_or(true) {
+                        d.mixer_vols.insert(k, f);
+                        soft_dirty = true;
+                    }
                 }
                 SoftUpdate::MixerPan(k, v) => {
-                    d.mixer_pans.insert(k, v);
+                    if d.mixer_pans.get(&k).copied() != Some(v) {
+                        d.mixer_pans.insert(k, v);
+                        soft_dirty = true;
+                    }
                 }
                 SoftUpdate::OutRouterLink(idx, v) => {
                     if d.out_router_links.get(&idx).copied() != Some(v) {
@@ -610,6 +778,12 @@ impl AdmStore {
                 SoftUpdate::LbVirtOut(v) => {
                     if d.lb_virt_out != v {
                         d.lb_virt_out = v;
+                        dirty = true;
+                    }
+                }
+                SoftUpdate::InputStereoLink(ch, v) => {
+                    if d.input_stereo_links.get(&ch).copied() != Some(v) {
+                        d.input_stereo_links.insert(ch, v);
                         dirty = true;
                     }
                 }
@@ -626,7 +800,10 @@ impl AdmStore {
                     }
                 }
                 SoftUpdate::CompBlend(ch, f) => {
-                    d.comp_blend.insert(ch, f);
+                    if d.comp_blend.get(&ch).map(|&cur| (cur - f).abs() > 1e-4).unwrap_or(true) {
+                        d.comp_blend.insert(ch, f);
+                        soft_dirty = true;
+                    }
                 }
                 SoftUpdate::MainSrc(v) => {
                     if d.main_src != v {
@@ -640,7 +817,151 @@ impl AdmStore {
         if dirty {
             self.config.direct_usb.initialized = true;
             self.save_current_config();
+            false
+        } else if soft_dirty {
+            self.config.direct_usb.initialized = true;
+            true
+        } else {
+            false
         }
+    }
+
+    fn sync_mixer_settings_from_tree(&mut self, overwrite: bool) -> bool {
+        let Some(dev_path) = self.device_path.as_ref() else {
+            return false;
+        };
+        let Some(root) = self.root.as_ref() else {
+            return false;
+        };
+        let Some(dev_node) = root.get_path(dev_path) else {
+            return false;
+        };
+        let Some(state_node) = dev_node.children.iter().find(|n| n.tag == "State") else {
+            return false;
+        };
+        let Some(mixer_node) = state_node.children.iter().find(|n| n.tag == "Mixer") else {
+            return false;
+        };
+
+        let d = &mut self.config.direct_usb;
+        let mut changed = false;
+
+        for (bus_idx, mix_node) in mixer_node
+            .children
+            .iter()
+            .filter(|n| n.tag == "Mix")
+            .enumerate()
+        {
+            let bus_u8 = bus_idx as u8;
+            if let Some(bv) = mix_node
+                .children
+                .iter()
+                .find(|c| c.props.get("name").and_then(|v| v.as_str()) == Some("Vol"))
+                .and_then(|c| c.props.get("value"))
+                .and_then(|v| v.as_f64())
+            {
+                if overwrite || !d.bus_vols.contains_key(&bus_u8) {
+                    if d.bus_vols
+                        .get(&bus_u8)
+                        .map(|&cur| (cur - bv).abs() > 1e-4)
+                        .unwrap_or(true)
+                    {
+                        d.bus_vols.insert(bus_u8, bv);
+                        changed = true;
+                    }
+                }
+            }
+
+            let mut src_offset: usize = 0;
+            for pair_node in mix_node.children.iter().filter(|n| n.tag == "Pair") {
+                if let Some(pair_idx) = pair_node
+                    .props
+                    .get("index")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as usize)
+                {
+                    if let Some(link) = pair_node
+                        .children
+                        .iter()
+                        .find(|c| c.props.get("name").and_then(|v| v.as_str()) == Some("StereoLink"))
+                        .and_then(|c| c.props.get("value"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
+                    {
+                        let lk = format!("{bus_idx}:{pair_idx}");
+                        if overwrite || !d.mixer_links.contains_key(&lk) {
+                            if d.mixer_links.get(&lk).copied() != Some(link) {
+                                d.mixer_links.insert(lk, link);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                let ch_count = pair_node.children.iter().filter(|c| c.tag == "Channel").count();
+                for ch_node in pair_node.children.iter().filter(|c| c.tag == "Channel") {
+                    let side = ch_node
+                        .props
+                        .get("index")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as usize;
+                    let src = src_offset + side;
+                    let key = format!("{bus_idx}:{src}");
+
+                    let ch_vol = ch_node
+                        .children
+                        .iter()
+                        .find(|c| c.props.get("name").and_then(|v| v.as_str()) == Some("Vol"))
+                        .and_then(|c| c.props.get("value"))
+                        .and_then(|v| v.as_f64());
+                    let ch_pan = ch_node
+                        .children
+                        .iter()
+                        .find(|c| c.props.get("name").and_then(|v| v.as_str()) == Some("Pan"))
+                        .and_then(|c| c.props.get("value"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32);
+                    let ch_mute = ch_node
+                        .children
+                        .iter()
+                        .find(|c| c.props.get("name").and_then(|v| v.as_str()) == Some("Mute"))
+                        .and_then(|c| c.props.get("value"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32);
+
+                    if let Some(m) = ch_mute {
+                        if overwrite || !d.mixer_mutes.contains_key(&key) {
+                            if d.mixer_mutes.get(&key).copied() != Some(m) {
+                                d.mixer_mutes.insert(key.clone(), m);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if let Some(v) = ch_vol {
+                        if overwrite || !d.mixer_vols.contains_key(&key) {
+                            if d.mixer_vols
+                                .get(&key)
+                                .map(|&cur| (cur - v).abs() > 1e-4)
+                                .unwrap_or(true)
+                            {
+                                d.mixer_vols.insert(key.clone(), v);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if let Some(p) = ch_pan {
+                        if overwrite || !d.mixer_pans.contains_key(&key) {
+                            if d.mixer_pans.get(&key).copied() != Some(p) {
+                                d.mixer_pans.insert(key, p);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                src_offset += ch_count;
+            }
+        }
+        changed
     }
 
     fn get_int_val(&self, opt_path: &Option<Vec<usize>>) -> i32 {
@@ -754,10 +1075,16 @@ impl AdmStore {
                     if self.prev_main_vol_before_ref.is_none() {
                         let cur = self.get_f64_val(&self.main_vol_path, -35.0);
                         self.prev_main_vol_before_ref = Some(cur);
+                        self.config.direct_usb.prev_main_vol_before_ref = Some(cur);
                     }
                     let target = self.get_f64_val(&self.ref_vol_path, -18.0);
                     set_val(&mut self.root, mv_path, JuceVar::Double(target));
-                } else if let Some(prev) = self.prev_main_vol_before_ref.take() {
+                } else if let Some(prev) = self
+                    .prev_main_vol_before_ref
+                    .take()
+                    .or_else(|| self.config.direct_usb.prev_main_vol_before_ref.take())
+                {
+                    self.config.direct_usb.prev_main_vol_before_ref = None;
                     set_val(&mut self.root, mv_path, JuceVar::Double(prev));
                 }
             }
@@ -767,8 +1094,27 @@ impl AdmStore {
             }
             CustomFnMode::BypassDsp => {
                 let paths = self.dsp_bypass_paths.clone();
-                for tp in paths {
-                    set_val(&mut self.root, Some(tp), JuceVar::Int(bit));
+                if active {
+                    self.config.direct_usb.pre_bypass_dsp.clear();
+                    for tp in paths {
+                        let key = tp.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+                        let cur = self.get_int_val(&Some(tp.clone()));
+                        self.config.direct_usb.pre_bypass_dsp.insert(key, cur);
+                        set_val(&mut self.root, Some(tp), JuceVar::Int(1));
+                    }
+                } else {
+                    for tp in paths {
+                        let key = tp.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+                        let restore_v = self
+                            .config
+                            .direct_usb
+                            .pre_bypass_dsp
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(1);
+                        set_val(&mut self.root, Some(tp), JuceVar::Int(restore_v));
+                    }
+                    self.config.direct_usb.pre_bypass_dsp.clear();
                 }
             }
             CustomFnMode::ToggleScene1
@@ -792,8 +1138,14 @@ impl AdmStore {
                 }
             }
         }
+        let mut soft_changed = false;
         for (tp, val) in &cmds {
-            self.record_engine_setting(tp, val);
+            if self.record_engine_setting(tp, val) {
+                soft_changed = true;
+            }
+        }
+        if soft_changed {
+            self.save_current_config();
         }
         (cmds, scene_toggle)
     }
@@ -826,8 +1178,14 @@ impl AdmStore {
             _ => {}
         }
 
+        let mut soft_changed = false;
         for (tp, val) in &cmds {
-            self.record_engine_setting(tp, val);
+            if self.record_engine_setting(tp, val) {
+                soft_changed = true;
+            }
+        }
+        if soft_changed {
+            self.save_current_config();
         }
         cmds
     }
@@ -994,20 +1352,24 @@ impl AdmStore {
                                         }
                                         self.mic_mute_paths.push(mp);
                                     }
-                                    if let Some(eq_i) = find_child_idx(ch_node, |c| c.tag == "EQ") {
-                                        let mut eq_p = p.clone();
-                                        eq_p.push(eq_i);
-                                        if let Some(bp) = find_param_path(&tree, &eq_p, "eqByps") {
-                                            self.dsp_bypass_paths.push(bp);
+                                    let is_analog_ch = find_param_path(&tree, &p, "G").is_some()
+                                        || find_param_path(&tree, &p, "48V").is_some();
+                                    if is_analog_ch {
+                                        if let Some(eq_i) = find_child_idx(ch_node, |c| c.tag == "EQ") {
+                                            let mut eq_p = p.clone();
+                                            eq_p.push(eq_i);
+                                            if let Some(bp) = find_param_path(&tree, &eq_p, "eqByps") {
+                                                self.dsp_bypass_paths.push(bp);
+                                            }
                                         }
-                                    }
-                                    if let Some(cp_i) =
-                                        find_child_idx(ch_node, |c| c.tag == "Compressor")
-                                    {
-                                        let mut cp_p = p.clone();
-                                        cp_p.push(cp_i);
-                                        if let Some(bp) = find_param_path(&tree, &cp_p, "byps") {
-                                            self.dsp_bypass_paths.push(bp);
+                                        if let Some(cp_i) =
+                                            find_child_idx(ch_node, |c| c.tag == "Compressor")
+                                        {
+                                            let mut cp_p = p.clone();
+                                            cp_p.push(cp_i);
+                                            if let Some(bp) = find_param_path(&tree, &cp_p, "byps") {
+                                                self.dsp_bypass_paths.push(bp);
+                                            }
                                         }
                                     }
                                 }
@@ -1037,11 +1399,14 @@ impl AdmStore {
     ) -> Result<JuceVar, String> {
         let node = self.root.as_ref().and_then(|r| r.get_path(path));
         let existing = node.and_then(|n| n.props.get(prop));
-        let vm_val_type = node
-            .and_then(|n| n.props.get("key"))
-            .and_then(|k| k.as_i64())
-            .and_then(|id| self.vm_types.get(&id))
-            .map(|s| s.as_str());
+        let vm_val_type = if prop == "value" {
+            node.and_then(|n| n.props.get("key"))
+                .and_then(|k| k.as_i64())
+                .and_then(|id| self.vm_types.get(&id))
+                .map(|s| s.as_str())
+        } else {
+            None
+        };
         JuceVar::from_json_with_hint(value, existing, vm_val_type)
     }
 }
@@ -1103,6 +1468,9 @@ async fn set_device_nickname(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DeviceListEntry>, String> {
+    if device_id.trim().is_empty() {
+        return Err("Empty device_id".into());
+    }
     let entries = {
         let mut st = state.store.lock().await;
         let entry = st.config.devices.entry(device_id).or_default();
@@ -1180,12 +1548,18 @@ async fn set_backend_mode(
     }
     {
         let mut st = state.store.lock().await;
+        st.pending_switch_id = None;
         st.config.backend_mode = mode;
         st.save_current_config();
     }
     let info = {
         let mut bi = state.backend_info.lock().await;
         bi.mode = mode;
+        bi.active_engine = if mode == BackendMode::DirectUsb {
+            "direct_usb".into()
+        } else {
+            "adm".into()
+        };
         bi.clone()
     };
     let _ = state.mode_tx.send(mode);
@@ -1265,7 +1639,10 @@ async fn set_property_inner(
     value: serde_json::Value,
     state: &State<'_, AppState>,
 ) -> Result<(), String> {
-    let juce_val = {
+    if prop.is_empty() || prop.starts_with("__hw_") || prop.contains('\0') {
+        return Err("Invalid property name".into());
+    }
+    let (juce_val, needs_debounced_save) = {
         let mut store = state.store.lock().await;
         if store.pending_switch_id.is_some() {
             return Ok(());
@@ -1281,11 +1658,16 @@ async fn set_property_inner(
                 store.current_db = db.clamp(-128.0, 0.0);
             }
         }
-        if prop == "value" {
-            store.record_engine_setting(&path, &coerced);
-        }
-        coerced
+        let soft_save = if prop == "value" {
+            store.record_engine_setting(&path, &coerced)
+        } else {
+            false
+        };
+        (coerced, soft_save)
     };
+    if needs_debounced_save {
+        schedule_debounced_config_save(state.store.clone());
+    }
 
     state
         .cmd_tx
@@ -1298,9 +1680,12 @@ async fn set_property_inner(
 }
 
 #[tauri::command]
-async fn set_volume(db: f64, state: State<'_, AppState>) -> Result<(), String> {
+async fn set_volume(db: f64, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if !db.is_finite() {
+        return Err("Invalid volume value".into());
+    }
     let clamped = db.clamp(-128.0, 0.0);
-    let path = {
+    let (path, needs_debounced_save) = {
         let mut store = state.store.lock().await;
         if store.pending_switch_id.is_some() {
             return Ok(());
@@ -1313,8 +1698,21 @@ async fn set_volume(db: f64, state: State<'_, AppState>) -> Result<(), String> {
                     .insert("value".to_string(), JuceVar::Double(clamped));
             }
         }
-        path
+        let soft_save = store.record_engine_setting(&path, &JuceVar::Double(clamped));
+        (path, soft_save)
     };
+    if needs_debounced_save {
+        schedule_debounced_config_save(state.store.clone());
+    }
+    let _ = app.emit("volume-changed", clamped);
+    let _ = app.emit(
+        "param-changed",
+        ParamChangeEvent {
+            path: path.clone(),
+            prop: "value".into(),
+            value: serde_json::json!(clamped),
+        },
+    );
 
     state
         .cmd_tx
@@ -1342,6 +1740,9 @@ async fn save_ui_prefs(
     prefs: serde_json::Value,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if !prefs.is_object() {
+        return Err("Preferences payload must be a JSON object".into());
+    }
     let theme = prefs
         .get("theme")
         .and_then(|v| v.as_str())
@@ -1411,6 +1812,7 @@ static WINDOW_LAYOUT_READY: AtomicBool = AtomicBool::new(false);
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static USB_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIRECT_USB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UI_SURFACE_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 fn wait_for_usb_worker_shutdown() {
     APP_EXITING.store(true, Ordering::SeqCst);
@@ -1581,6 +1983,9 @@ fn schedule_window_layout_save(window: tauri::WebviewWindow) {
         let snap = snapshot_window_bounds(&window);
         let app_state = window.state::<AppState>();
         let mut st = app_state.store.lock().await;
+        if LAYOUT_SAVE_GEN.load(Ordering::Relaxed) != save_gen {
+            return;
+        }
         apply_window_bounds(&snap, &mut st.config);
         st.save_current_config();
     });
@@ -1797,9 +2202,15 @@ async fn set_always_on_top(on_top: bool, window: tauri::WebviewWindow) -> Result
 
 #[tauri::command]
 async fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    UI_SURFACE_ACTIVE.store(false, Ordering::Relaxed);
     window
         .minimize()
         .map_err(|e| format!("Failed to minimize window: {e}"))
+}
+
+#[tauri::command]
+fn set_ui_visible(visible: bool) {
+    UI_SURFACE_ACTIVE.store(visible, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -2053,7 +2464,11 @@ mod win32_frame {
 
 #[cfg(target_os = "windows")]
 fn win32_sync_dwm_frame(window: &tauri::WebviewWindow, native_full_frame: bool) {
-    let _ = window.set_shadow(native_full_frame);
+    static LAST_SHADOW_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
+    let m = if native_full_frame { 1 } else { 0 };
+    if LAST_SHADOW_MODE.swap(m, Ordering::Relaxed) != m {
+        let _ = window.set_shadow(native_full_frame);
+    }
     if let Ok(hwnd) = window.hwnd() {
         win32_frame::apply_mode_dwm(hwnd.0, native_full_frame);
     }
@@ -2195,7 +2610,8 @@ fn build_tray_menu_state_nonblocking(app: &AppHandle) -> Option<TrayMenuState> {
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_theme)
                 .to_string();
-            let muted = st.get_int_val(&st.main_mute_path) != 0;
+            let muted = st.get_int_val(&st.main_mute_path) != 0
+                || st.get_int_val(&st.global_mute_path) != 0;
             (theme, st.connected, muted)
         }
         Err(_) => return None,
@@ -2230,7 +2646,8 @@ async fn build_tray_menu_state_async(app: &AppHandle) -> TrayMenuState {
             .and_then(|v| v.as_str())
             .unwrap_or(default_theme)
             .to_string();
-        let muted = st.get_int_val(&st.main_mute_path) != 0;
+        let muted = st.get_int_val(&st.main_mute_path) != 0
+            || st.get_int_val(&st.global_mute_path) != 0;
         (theme, st.connected, muted)
     };
     let device_name = {
@@ -2395,7 +2812,9 @@ async fn tray_menu_action(
                             node.props.insert("value".into(), val.clone());
                         }
                     }
-                    st.record_engine_setting(&path, &val);
+                    if st.record_engine_setting(&path, &val) {
+                        st.save_current_config();
+                    }
                     Some((path, val))
                 } else {
                     None
@@ -2434,6 +2853,7 @@ async fn tray_menu_action(
 }
 
 fn show_main_window(app: &AppHandle) {
+    UI_SURFACE_ACTIVE.store(true, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -2468,11 +2888,7 @@ async fn hide_to_tray(
         apply_window_bounds(&snap, &mut st.config);
         st.save_current_config();
     }
-    let _ = state.cmd_tx.send(OutboundPropertyChange {
-        path: Vec::new(),
-        prop: "__hw_save_boot".to_string(),
-        value: JuceVar::Int(1),
-    });
+    UI_SURFACE_ACTIVE.store(false, Ordering::Relaxed);
     window
         .hide()
         .map_err(|e| format!("Failed to hide window: {e}"))?;
@@ -2500,19 +2916,11 @@ async fn quit_app(
     Ok(())
 }
 
-/// Commit the hardware Boot State, let the USB worker release the device cleanly, then exit.
+/// Let the USB worker release any open device handle cleanly, then exit.
 /// Uses `app.exit(0)` (not a window close) because the hidden tray-menu window would otherwise
 /// keep the process alive headless after the main window is destroyed.
 async fn finish_quit(app: AppHandle) {
-    {
-        let state = app.state::<AppState>();
-        let _ = state.cmd_tx.send(OutboundPropertyChange {
-            path: Vec::new(),
-            prop: "__hw_save_boot".to_string(),
-            value: JuceVar::Int(1),
-        });
-    }
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    UI_SURFACE_ACTIVE.store(false, Ordering::Relaxed);
     let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
     app.exit(0);
 }
@@ -2531,8 +2939,10 @@ async fn install_app_update(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let allowed = |u: &str| {
-            u.starts_with("https://github.com/1ps3/iD-Interface/")
-                || u.starts_with("https://objects.githubusercontent.com/")
+            u.starts_with("https://github.com/1ps3/iD-Interface/releases/download/")
+                && !u.contains("..")
+                && u.is_ascii()
+                && !u.chars().any(|c| c.is_whitespace() || c.is_control())
         };
 
         let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -2542,7 +2952,7 @@ async fn install_app_update(
             .to_ascii_lowercase()
             .contains("\\program files");
 
-        // Flush config & hardware boot state before replacing/restarting
+        // Flush local config before replacing/restarting (onboard flash is manual-only)
         let snap = app.get_webview_window("main").map(|w| snapshot_window_bounds(&w));
         {
             let mut st = state.store.lock().await;
@@ -2551,28 +2961,22 @@ async fn install_app_update(
             }
             st.save_current_config();
         }
-        let _ = state.cmd_tx.send(OutboundPropertyChange {
-            path: Vec::new(),
-            prop: "__hw_save_boot".to_string(),
-            value: JuceVar::Int(1),
-        });
 
         // Portable mode: download new exe next to current exe, swap & relaunch automatically
         if !in_prog_files && allowed(&portable_url) {
             let new_exe = cur_dir.join("id-interface.exe.update");
-            let url_esc = portable_url.replace('\'', "''");
-            let out_esc = new_exe.to_string_lossy().replace('\'', "''");
+            let dl_url = portable_url.clone();
+            let dl_out = new_exe.clone();
             let dl = tokio::task::spawn_blocking(move || {
                 std::process::Command::new("powershell")
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
                         "-Command",
-                        &format!(
-                            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
-                            url_esc, out_esc
-                        ),
+                        "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:ID_UPD_URL -OutFile $env:ID_UPD_OUT",
                     ])
+                    .env("ID_UPD_URL", &dl_url)
+                    .env("ID_UPD_OUT", &dl_out)
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()
             })
@@ -2597,15 +3001,11 @@ async fn install_app_update(
             let cur_clean = cur_exe
                 .to_string_lossy()
                 .trim_start_matches(r"\\?\")
-                .replace('\'', "''");
+                .to_string();
             let new_clean = new_exe
                 .to_string_lossy()
                 .trim_start_matches(r"\\?\")
-                .replace('\'', "''");
-            let ps_script = format!(
-                "for ($i=0; $i -lt 10; $i++) {{ Start-Sleep -Milliseconds 400; try {{ Move-Item -Force -LiteralPath '{}' -Destination '{}' -ErrorAction Stop; break }} catch {{}} }}; Start-Process -FilePath '{}'",
-                new_clean, cur_clean, cur_clean
-            );
+                .to_string();
             std::process::Command::new("powershell")
                 .args([
                     "-NoProfile",
@@ -2613,8 +3013,10 @@ async fn install_app_update(
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
-                    &ps_script,
+                    "for ($i=0; $i -lt 10; $i++) { Start-Sleep -Milliseconds 400; try { Move-Item -Force -LiteralPath $env:ID_UPD_SRC -Destination $env:ID_UPD_DST -ErrorAction Stop; break } catch {} }; Start-Process -FilePath $env:ID_UPD_DST",
                 ])
+                .env("ID_UPD_SRC", &new_clean)
+                .env("ID_UPD_DST", &cur_clean)
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Failed to spawn updater: {e}"))?;
@@ -2628,19 +3030,18 @@ async fn install_app_update(
         // Installed copy (Program Files): download & launch the NSIS installer directly
         if allowed(&setup_url) {
             let tmp_setup = std::env::temp_dir().join("iD-Interface-setup.exe");
-            let url_esc = setup_url.replace('\'', "''");
-            let out_esc = tmp_setup.to_string_lossy().replace('\'', "''");
+            let dl_url = setup_url.clone();
+            let dl_out = tmp_setup.clone();
             let dl = tokio::task::spawn_blocking(move || {
                 std::process::Command::new("powershell")
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
                         "-Command",
-                        &format!(
-                            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
-                            url_esc, out_esc
-                        ),
+                        "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:ID_UPD_URL -OutFile $env:ID_UPD_OUT",
                     ])
+                    .env("ID_UPD_URL", &dl_url)
+                    .env("ID_UPD_OUT", &dl_out)
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()
             })
@@ -2682,7 +3083,7 @@ async fn install_app_update(
             return Ok("browser".into());
         };
 
-        // Flush config & hardware boot state before replacing/restarting
+        // Flush local config before replacing/restarting (onboard flash is manual-only)
         let snap = app.get_webview_window("main").map(|w| snapshot_window_bounds(&w));
         {
             let mut st = state.store.lock().await;
@@ -2691,11 +3092,6 @@ async fn install_app_update(
             }
             st.save_current_config();
         }
-        let _ = state.cmd_tx.send(OutboundPropertyChange {
-            path: Vec::new(),
-            prop: "__hw_save_boot".to_string(),
-            value: JuceVar::Int(1),
-        });
 
         let tmp_dmg = std::env::temp_dir().join("id-interface-update.dmg");
         let dmg_str = tmp_dmg.to_string_lossy().to_string();
@@ -2790,12 +3186,45 @@ async fn open_external_url(url: String) -> Result<(), String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("Only http/https URLs are allowed".into());
     }
+    if url.chars().any(|c| c.is_control()) {
+        return Err("Invalid characters in URL".into());
+    }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(&url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Failed to open URL (ShellExecuteW code {rc})"));
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -2870,8 +3299,8 @@ fn spawn_mdns_browser(addr_tx: watch::Sender<Option<SocketAddr>>) {
                             p,
                         )));
                     }
-                } else {
-                    last_port = None;
+                } else if last_port.take().is_some() {
+                    let _ = mac_tx.send(None);
                 }
                 std::thread::sleep(Duration::from_millis(1200));
             }
@@ -2879,32 +3308,43 @@ fn spawn_mdns_browser(addr_tx: watch::Sender<Option<SocketAddr>>) {
     }
 
     std::thread::spawn(move || {
+        // Defer starting mDNS multicast sockets while Direct USB mode is active so Direct USB
+        // users never trigger Windows Firewall prompts or background mDNS traffic.
+        while DIRECT_USB_ACTIVE.load(Ordering::Relaxed) {
+            if APP_EXITING.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let Ok(mdns) = ServiceDaemon::new() else { return };
         let Ok(receiver) = mdns.browse("_adm._tcp.local.") else { return };
 
         while let Ok(event) = receiver.recv() {
-            if let ServiceEvent::ServiceResolved(info) = event {
-                // Only connect to AudientDeviceManager (TXT type=Server), never to iD Control clients
-                let is_server = info
-                    .get_property_val_str("type")
-                    .map(|t| t.eq_ignore_ascii_case("Server"))
-                    .unwrap_or_else(|| info.get_fullname().starts_with("ADM"));
-                if !is_server {
-                    continue;
+            if APP_EXITING.load(Ordering::Relaxed) {
+                let _ = mdns.shutdown();
+                break;
+            }
+            match event {
+                ServiceEvent::ServiceResolved(info) => {
+                    // Only connect to AudientDeviceManager (TXT type=Server), never to iD Control clients
+                    let is_server = info
+                        .get_property_val_str("type")
+                        .map(|t| t.eq_ignore_ascii_case("Server"))
+                        .unwrap_or_else(|| info.get_fullname().starts_with("ADM"));
+                    if !is_server {
+                        continue;
+                    }
+                    let port = info.get_port();
+                    // Always connect over local loopback so we never hijack a neighbor's interface on shared studio Wi-Fi
+                    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                    let _ = addr_tx.send(Some(SocketAddr::new(ip, port)));
                 }
-
-                let port = info.get_port();
-                // Prefer 127.0.0.1 on macOS to avoid Local Network firewall blocks on LAN IPs
-                #[cfg(target_os = "macos")]
-                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                #[cfg(not(target_os = "macos"))]
-                let ip = info
-                    .get_addresses()
-                    .iter()
-                    .find(|ip| ip.is_ipv4())
-                    .copied()
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-                let _ = addr_tx.send(Some(SocketAddr::new(ip, port)));
+                ServiceEvent::ServiceRemoved(_, fullname) => {
+                    if fullname.starts_with("ADM") {
+                        let _ = addr_tx.send(None);
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -2943,29 +3383,35 @@ async fn handle_adm_frame(
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let (snapshot, current_db, restore_cmds) = {
+                let (has_dev, snapshot, current_db, restore_cmds) = {
                     let mut st = store.lock().await;
                     st.load_tree(tree);
-                    let restore_cmds = st.build_startup_restore_cmds();
-                    (st.snapshot(), st.current_db, restore_cmds)
-                };
-                if let Some(name) = adm_dev_name {
-                    let info = {
-                        let mut bi = backend_info.lock().await;
-                        bi.active_engine = "adm".into();
-                        bi.device_id.clear();
-                        bi.serial.clear();
-                        bi.device_name = name;
-                        bi.clone()
+                    let has_dev = st.device_path.is_some();
+                    st.connected = has_dev;
+                    let restore_cmds = if has_dev {
+                        st.build_startup_restore_cmds()
+                    } else {
+                        Vec::new()
                     };
-                    let _ = app.emit("backend-info", &info);
+                    (has_dev, st.snapshot(), st.current_db, restore_cmds)
+                };
+                {
+                    let mut bi = backend_info.lock().await;
+                    bi.active_engine = "adm".into();
+                    bi.device_id.clear();
+                    bi.serial.clear();
+                    bi.device_name = adm_dev_name.unwrap_or_else(|| "Audient".into());
+                    let _ = app.emit("backend-info", &*bi);
                 }
+                let _ = app.emit("adm-status", has_dev);
                 for cmd in restore_cmds {
                     let _ = cmd_tx.send(cmd);
                 }
-                let _ = app.emit("volume-changed", current_db);
-                if let Some(snap) = snapshot {
-                    let _ = app.emit("state-snapshot", &snap);
+                if has_dev {
+                    let _ = app.emit("volume-changed", current_db);
+                    if let Some(snap) = snapshot {
+                        let _ = app.emit("state-snapshot", &snap);
+                    }
                 }
             }
         }
@@ -3019,7 +3465,9 @@ async fn handle_adm_frame(
                             }
 
                             if prop == "value" && st.startup_restored {
-                                st.record_engine_setting(&path, &value);
+                                if st.record_engine_setting(&path, &value) {
+                                    st.save_current_config();
+                                }
                             }
 
                             if !needs_snapshot {
@@ -3043,17 +3491,44 @@ async fn handle_adm_frame(
                 }
                 // Child add/remove/move or a full re-sync shifts tree indices, so re-resolve every
                 // cached param path (HP1 vol, Main Mute, FnActive, SR, ...) against the new layout.
+                let mut conn_transition: Option<(bool, Option<String>)> = None;
                 if structural_change {
+                    let was_conn = st.connected;
                     if let Some(tree) = st.root.take() {
                         st.load_tree(tree);
                     }
+                    let now_conn = st.device_path.is_some();
+                    st.connected = now_conn;
+                    if now_conn != was_conn {
+                        let dev_nm = st
+                            .device_path
+                            .as_ref()
+                            .and_then(|dp| st.root.as_ref()?.get_path(dp))
+                            .and_then(|n| n.props.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        conn_transition = Some((now_conn, dev_nm));
+                    }
                 }
-                if needs_snapshot {
-                    st.snapshot()
-                } else {
-                    None
-                }
+                let snap = if needs_snapshot { st.snapshot() } else { None };
+                (snap, conn_transition)
             };
+            let (snapshot, conn_transition) = snapshot;
+
+            if let Some((now_conn, dev_nm)) = conn_transition {
+                {
+                    let mut bi = backend_info.lock().await;
+                    bi.device_name = dev_nm.unwrap_or_else(|| "Audient".into());
+                    let _ = app.emit("backend-info", &*bi);
+                }
+                let _ = app.emit("adm-status", now_conn);
+                if !now_conn {
+                    let silent = MeterFrame::silent();
+                    let _ = app.emit("meter-levels", silent.main_stereo());
+                    let _ = app.emit("meter-frame", &silent);
+                }
+            }
 
             if let Some(snap) = snapshot {
                 let _ = app.emit("state-snapshot", &snap);
@@ -3104,6 +3579,15 @@ async fn run_direct_usb_session(
     }
     DIRECT_USB_ACTIVE.store(true, Ordering::Relaxed);
     let _session_guard = DirectSessionGuard;
+    while cmd_rx.try_recv().is_ok() {}
+    {
+        let mut bi = backend_info.lock().await;
+        bi.active_engine = "direct_usb".into();
+        bi.device_id.clear();
+        bi.serial.clear();
+        bi.device_name = "Audient".into();
+        let _ = app.emit("backend-info", &*bi);
+    }
 
     #[derive(Clone, Default)]
     struct WorkerProfiles {
@@ -3130,6 +3614,13 @@ async fn run_direct_usb_session(
         fn profile_for(&self, device_id: &str) -> (DirectUsbSettings, Option<[u8; 4]>) {
             if let Some(p) = self.devices.get(device_id) {
                 (p.direct_usb.clone(), custom_fn_binding(p.custom_fn_mode))
+            } else if device_id.to_ascii_uppercase().starts_with("USB\\") && self.devices.len() == 1 {
+                if let Some(p) = self.devices.values().next() {
+                    if p.direct_usb.initialized {
+                        return (p.direct_usb.clone(), custom_fn_binding(p.custom_fn_mode));
+                    }
+                }
+                (DirectUsbSettings::default(), None)
             } else if self.devices.is_empty() && self.legacy_direct.initialized {
                 (
                     self.legacy_direct.clone(),
@@ -3146,6 +3637,7 @@ async fn run_direct_usb_session(
         Connected {
             tree: ValueTreeNode,
             info: UsbDeviceInfo,
+            from_boot_reload: bool,
         },
         SwitchCleared {
             device_id: String,
@@ -3292,6 +3784,53 @@ async fn run_direct_usb_session(
                     }
                 }
 
+                // On Windows hot-plug (`had_disconnected && !intentional_switch`), watch PnP
+                // passively first and let `audientusbaudio.sys`, Windows `AudioEndpointBuilder`
+                // (all 12 WDM endpoints), and `AudientAppLauncher.exe` finish their EP0 bring-up
+                // BEFORE we call `TUSBAUDIO_EnumerateDevices` / `OpenDeviceByIndex` (avoids
+                // double-open churn and EP0 collisions that cause `0xEF000011` `XACT_ERROR`).
+                #[cfg(target_os = "windows")]
+                let mut windows_pre_settled = false;
+                #[cfg(target_os = "windows")]
+                if had_disconnected && !intentional_switch {
+                    if let Some(passive) = api.list_devices_passive() {
+                        if passive.is_empty() {
+                            if !last_devices.is_empty() {
+                                last_devices.clear();
+                                let _ = usb_ev_tx.send(UsbEvent::DeviceList(Vec::new()));
+                            }
+                            if !notified_disconnected {
+                                notified_disconnected = true;
+                                let _ = usb_ev_tx.send(UsbEvent::Disconnected { device_id: None });
+                            }
+                            fail_streak = 0;
+                            interruptible_sleep(
+                                1000,
+                                &stop_worker,
+                                &usb_cmd_rx,
+                                &mut desired_device_id,
+                                &mut intentional_switch,
+                            );
+                            continue;
+                        }
+                        if fail_streak == 0 {
+                            interruptible_sleep(
+                                2200,
+                                &stop_worker,
+                                &usb_cmd_rx,
+                                &mut desired_device_id,
+                                &mut intentional_switch,
+                            );
+                            if stop_worker.load(Ordering::Relaxed)
+                                || APP_EXITING.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            windows_pre_settled = true;
+                        }
+                    }
+                }
+
                 let (open_res, scanned) = api.scan_and_open(desired_device_id.as_deref());
                 if scanned != last_devices {
                     last_devices = scanned.clone();
@@ -3305,6 +3844,8 @@ async fn run_direct_usb_session(
                         {
                             fail_streak = fail_streak.saturating_add(1);
                         }
+                        #[cfg(target_os = "windows")]
+                        let is_ep0_unresponsive = err.contains("unresponsive");
                         if err != last_err_msg {
                             eprintln!("[DirectUSB] {err}");
                             last_err_msg = err;
@@ -3316,23 +3857,41 @@ async fn run_direct_usb_session(
                             let _ = usb_ev_tx.send(UsbEvent::Disconnected { device_id: None });
                         }
                         #[cfg(target_os = "windows")]
-                        {
-                            // If Windows PnP sees a plugged-in MK3 while Thesycon's DLL failed to
-                            // open it, unload & reload audientusbaudioapi_x64.dll to clear stale state.
+                        let disconnect_sleep_ms = {
+                            // Only reload `audientusbaudioapi_x64.dll` when Windows PnP sees a
+                            // physically connected MK3 that Thesycon's DLL failed to open (with
+                            // capped backoff) — NEVER churn `FreeLibrary`/`LoadLibraryExW` while
+                            // unplugged or hammer xHCI when hardware EP0 returned XACT_ERROR.
                             let pnp_sees_mk3 = !scanned.is_empty()
                                 || api
                                     .list_devices_passive()
                                     .map(|v| !v.is_empty())
                                     .unwrap_or(false);
-                            if (pnp_sees_mk3 && fail_streak % 2 == 0) || (fail_streak % 6 == 0) {
-                                eprintln!(
-                                    "[DirectUSB] Reloading USB driver API (fail_streak={fail_streak}, pnp_present={pnp_sees_mk3})"
-                                );
-                                needs_api_reload = true;
+                            if pnp_sees_mk3 {
+                                let should_reload = if is_ep0_unresponsive {
+                                    fail_streak == 2
+                                } else {
+                                    fail_streak == 3
+                                        || fail_streak == 8
+                                        || (fail_streak <= 40 && fail_streak % 12 == 0)
+                                };
+                                if should_reload {
+                                    eprintln!(
+                                        "[DirectUSB] Reloading USB driver API (fail_streak={fail_streak}, pnp_present=true)"
+                                    );
+                                    needs_api_reload = true;
+                                }
+                                if is_ep0_unresponsive { 2500 } else { 800 }
+                            } else {
+                                fail_streak = 0;
+                                1200
                             }
-                        }
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let disconnect_sleep_ms = 800;
+
                         interruptible_sleep(
-                            800,
+                            disconnect_sleep_ms,
                             &stop_worker,
                             &usb_cmd_rx,
                             &mut desired_device_id,
@@ -3342,10 +3901,14 @@ async fn run_direct_usb_session(
                     }
                 };
 
-                // On true USB hot-plug reconnect (not an intentional software switch between already
-                // plugged-in devices), release the handle briefly so MK3 firmware + Windows audio
-                // endpoints finish booting before vendor control traffic starts.
-                if had_disconnected && !intentional_switch {
+                // On macOS / Linux hot-plug reconnect (where Windows pre-settle didn't already run),
+                // release the handle briefly so MK3 firmware + OS audio endpoints finish booting.
+                #[cfg(target_os = "windows")]
+                let need_post_open_settle = had_disconnected && !intentional_switch && !windows_pre_settled;
+                #[cfg(not(target_os = "windows"))]
+                let need_post_open_settle = had_disconnected && !intentional_switch;
+
+                if need_post_open_settle {
                     drop(dev);
                     interruptible_sleep(
                         1800,
@@ -3385,6 +3948,14 @@ async fn run_direct_usb_session(
                     fail_streak = 0;
                 }
                 last_err_msg.clear();
+                let orig_scan_id = info.id.clone();
+                if info.serial.is_empty() {
+                    let hw_ser = read_hardware_serial(&dev);
+                    if !hw_ser.is_empty() {
+                        info.serial = hw_ser.clone();
+                        info.id = hw_ser;
+                    }
+                }
                 desired_device_id = Some(info.id.clone());
                 eprintln!("[DirectUSB] Connected: {} (PID {:04X})", info.model, info.pid);
 
@@ -3397,25 +3968,46 @@ async fn run_direct_usb_session(
                     &info,
                     &snap_settings,
                     snap_custom_fn,
+                    true,
                 );
                 if info.serial.is_empty() && !ctx.serial.is_empty() {
                     info.serial = ctx.serial.clone();
+                    info.id = ctx.serial.clone();
+                    ctx.device_id = info.id.clone();
+                    if let Some(dev_node) = ctx.tree.get_path_mut(&[0, 0]) {
+                        dev_node.props.insert("deviceId".into(), JuceVar::String(info.id.clone()));
+                    }
+                    desired_device_id = Some(info.id.clone());
                 }
-                if !last_devices.iter().any(|d| d.id == info.id) {
+                if orig_scan_id != info.id {
+                    last_devices.retain(|d| d.id != orig_scan_id);
+                }
+                if let Some(existing) = last_devices.iter_mut().find(|d| d.id == info.id) {
+                    *existing = info.clone();
+                } else {
                     last_devices.push(info.clone());
                     last_devices.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.id.cmp(&b.id)));
-                    let _ = usb_ev_tx.send(UsbEvent::DeviceList(last_devices.clone()));
                 }
+                let _ = usb_ev_tx.send(UsbEvent::DeviceList(last_devices.clone()));
                 let _ = usb_ev_tx.send(UsbEvent::Connected {
                     tree: ctx.tree.clone(),
                     info: info.clone(),
+                    from_boot_reload: false,
                 });
 
-                let mut last_event_poll = std::time::Instant::now() - Duration::from_millis(50);
-                let mut last_panel_poll = std::time::Instant::now() - Duration::from_millis(80);
-                let mut last_meter_poll = std::time::Instant::now() - Duration::from_millis(50);
-                let mut last_dev_scan = std::time::Instant::now();
+                let connect_instant = std::time::Instant::now();
+                let mut last_event_poll = connect_instant + Duration::from_millis(25);
+                let mut last_panel_poll = connect_instant + Duration::from_millis(45);
+                let mut last_meter_poll = connect_instant + Duration::from_millis(65);
+                let mut last_dev_scan = connect_instant;
                 let mut err_streak = 0u32;
+                // Two gentle post-connect mixer drip-relatch passes (+1.2s and +3.2s) guarantee that
+                // XMOS Tile 1's live audio mixer (`Virt 3/4`, etc.) matches the UI faders even if
+                // Windows `AudioSrv` opens WDM `Virtual Output` streams seconds after USB plug-in.
+                let mut relatch_pass: u8 = 0;
+                let mut relatch_queue: Vec<(u8, u8)> = Vec::new();
+                let mut relatch_cursor: usize = 0;
+                let mut last_relatch_step = connect_instant;
 
                 while !stop_worker.load(Ordering::Relaxed) && !APP_EXITING.load(Ordering::Relaxed) {
                     // Drain all queued outbound writes for THIS device (coalescing duplicates per path)
@@ -3468,7 +4060,18 @@ async fn run_direct_usb_session(
                         ctx.expected_fn_bytes = b;
                     }
                     if let Some(ref tree_snap) = latest_tree {
-                        write_param_batch_to_hardware(&dev, &mut ctx, tree_snap, &batch);
+                        let corrections = write_param_batch_to_hardware(&dev, &mut ctx, tree_snap, &batch);
+                        ctx.tree = tree_snap.clone();
+                        for (cp, cv) in corrections {
+                            if let Some(n) = ctx.tree.get_path_mut(&cp) {
+                                n.props.insert("value".into(), cv.clone());
+                            }
+                            let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
+                                device_id: info.id.clone(),
+                                path: cp,
+                                value: cv,
+                            });
+                        }
                     }
                     if do_save_boot {
                         if let Err(st) = save_boot_state(&dev) {
@@ -3501,10 +4104,14 @@ async fn run_direct_usb_session(
                                     &info,
                                     &reload_settings,
                                     reload_custom_fn,
+                                    false,
                                 );
+                                relatch_pass = 2;
+                                relatch_queue.clear();
                                 let _ = usb_ev_tx.send(UsbEvent::Connected {
                                     tree: ctx.tree.clone(),
                                     info: info.clone(),
+                                    from_boot_reload: true,
                                 });
                             }
                             Err(st) => {
@@ -3513,13 +4120,45 @@ async fn run_direct_usb_session(
                         }
                     }
 
+                    let ui_active = UI_SURFACE_ACTIVE.load(Ordering::Relaxed);
+                    let event_interval = Duration::from_millis(if ui_active { 35 } else { 100 });
+                    let panel_interval = Duration::from_millis(if ui_active { 65 } else { 180 });
+                    let meter_interval = Duration::from_millis(40);
+
                     let now = std::time::Instant::now();
-                    if now.duration_since(last_event_poll) >= Duration::from_millis(16) {
+                    let since_connect_ms = now.saturating_duration_since(connect_instant).as_millis();
+                    if (relatch_pass == 0 && since_connect_ms >= 1200)
+                        || (relatch_pass == 1 && relatch_queue.is_empty() && since_connect_ms >= 3200)
+                    {
+                        relatch_pass += 1;
+                        relatch_queue = collect_mixer_relatch_targets(&ctx);
+                        relatch_cursor = 0;
+                    }
+                    if relatch_cursor < relatch_queue.len()
+                        && now.saturating_duration_since(last_relatch_step) >= Duration::from_millis(45)
+                    {
+                        last_relatch_step = now;
+                        let end = (relatch_cursor + 4).min(relatch_queue.len());
+                        let include_bus = relatch_cursor == 0;
+                        relatch_mixer_slice(&dev, &ctx, &relatch_queue[relatch_cursor..end], include_bus);
+                        relatch_cursor = end;
+                        if relatch_cursor >= relatch_queue.len() {
+                            relatch_queue.clear();
+                        }
+                    }
+
+                    let mut tick_ctrl_ok = false;
+                    let mut tick_ctrl_err: Option<u32> = None;
+
+                    if now >= last_event_poll && now.duration_since(last_event_poll) >= event_interval {
                         last_event_poll = now;
                         match poll_hardware_events(&dev, &mut ctx) {
                             Ok(updates) => {
-                                err_streak = 0;
+                                tick_ctrl_ok = true;
                                 for (path, value) in updates {
+                                    if let Some(n) = ctx.tree.get_path_mut(&path) {
+                                        n.props.insert("value".into(), value.clone());
+                                    }
                                     let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
                                         device_id: info.id.clone(),
                                         path,
@@ -3527,49 +4166,78 @@ async fn run_direct_usb_session(
                                     });
                                 }
                             }
-                            Err(_) => {
-                                err_streak += 1;
-                                if err_streak >= 8 {
-                                    break;
-                                }
+                            Err(st) => {
+                                tick_ctrl_err = Some(st);
                             }
                         }
                     }
 
-                    if now.duration_since(last_panel_poll) >= Duration::from_millis(32) {
+                    if tick_ctrl_err.is_none()
+                        && now >= last_panel_poll
+                        && now.duration_since(last_panel_poll) >= panel_interval
+                    {
                         last_panel_poll = now;
-                        if let Ok(updates) = poll_watched_front_panel(&dev, &mut ctx, false) {
-                            for (path, value) in updates {
-                                let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
-                                    device_id: info.id.clone(),
-                                    path,
-                                    value,
-                                });
+                        match poll_watched_front_panel(&dev, &mut ctx, false) {
+                            Ok(updates) => {
+                                tick_ctrl_ok = true;
+                                for (path, value) in updates {
+                                    if let Some(n) = ctx.tree.get_path_mut(&path) {
+                                        n.props.insert("value".into(), value.clone());
+                                    }
+                                    let _ = usb_ev_tx.send(UsbEvent::ParamUpdated {
+                                        device_id: info.id.clone(),
+                                        path,
+                                        value,
+                                    });
+                                }
+                            }
+                            Err(st) => {
+                                tick_ctrl_err = Some(st);
                             }
                         }
                     }
 
-                    if now.duration_since(last_meter_poll) >= Duration::from_millis(16) {
+                    // Skip EP0 meter polling when minimized/hidden or if a control read NAKed this tick
+                    if ui_active
+                        && tick_ctrl_err.is_none()
+                        && now >= last_meter_poll
+                        && now.duration_since(last_meter_poll) >= meter_interval
+                    {
                         last_meter_poll = now;
-                        match poll_hardware_meters(&dev, ctx.analog_count, ctx.digital_count) {
-                            Ok(frame) => {
-                                err_streak = 0;
-                                let _ = usb_ev_tx.send(UsbEvent::Meters {
-                                    device_id: info.id.clone(),
-                                    frame,
-                                });
-                            }
-                            Err(_) => {
-                                err_streak += 1;
-                                if err_streak >= 8 {
-                                    break;
-                                }
-                            }
+                        if let Ok(frame) = poll_hardware_meters(&dev, ctx.analog_count, ctx.digital_count) {
+                            let _ = usb_ev_tx.send(UsbEvent::Meters {
+                                device_id: info.id.clone(),
+                                frame,
+                            });
                         }
+                    }
+
+                    if tick_ctrl_ok {
+                        err_streak = 0;
+                    } else if let Some(st) = tick_ctrl_err {
+                        err_streak += 1;
+                        #[cfg(target_os = "windows")]
+                        let max_errs = {
+                            let fatal_ep0 = matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030);
+                            let unplugged = api
+                                .list_devices_passive()
+                                .map(|v| v.is_empty())
+                                .unwrap_or(false);
+                            if fatal_ep0 || unplugged { 3 } else { 12 }
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let max_errs = {
+                            let _ = st;
+                            6
+                        };
+                        if err_streak >= max_errs {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
                     }
 
                     // Passively scan for newly plugged/unplugged MK3 interfaces without invalidating `dev`
-                    if now.duration_since(last_dev_scan) >= Duration::from_millis(1800) {
+                    if now.duration_since(last_dev_scan) >= Duration::from_millis(if ui_active { 1800 } else { 3600 }) {
                         last_dev_scan = now;
                         if let Some(mut scanned) = api.list_devices_passive() {
                             // Preserve the active open device's authoritative ID/serial so passive PnP
@@ -3607,7 +4275,7 @@ async fn run_direct_usb_session(
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(if ui_active { 3 } else { 12 }));
                 }
 
                 // Release the USB handle immediately before sleeping or re-enumerating
@@ -3670,35 +4338,86 @@ async fn run_direct_usb_session(
                             let _ = app.emit("state-snapshot", &snap);
                         }
                     }
-                    UsbEvent::Connected { tree, info: dev_info } => {
+                    UsbEvent::Connected {
+                        tree,
+                        info: dev_info,
+                        from_boot_reload,
+                    } => {
                         let (snapshot, current_db, restore_tree, restore_cmds, entries, cur_fn_mode, prof_snap) = {
                             let mut st = store.lock().await;
+                            // Preserve outgoing device's live session tree across intentional multi-device switches
+                            if !st.active_device_id.is_empty() && st.active_device_id != dev_info.id {
+                                let outgoing_id = st.active_device_id.clone();
+                                if let Some(old_root) = st.root.clone() {
+                                    st.last_direct_trees.insert(outgoing_id, old_root);
+                                }
+                            }
                             st.pending_switch_id = None;
                             st.connected = true;
                             st.switch_active_device_profile(&dev_info.id);
-                            let prev_tree = st.last_direct_trees.remove(&dev_info.id);
+                            let prev_tree = st
+                                .last_direct_trees
+                                .remove(&dev_info.id)
+                                .or_else(|| st.active_saved_session_tree());
                             st.load_tree(tree);
-                            // Hot-plug: MK3 units reboot into flash Boot State, so push the
-                            // app's last live session back onto the same device (never 48V / volumes).
                             let mut restore_cmds: Vec<(Vec<usize>, JuceVar)> = Vec::new();
-                            if let Some(prev_tree) = prev_tree {
-                                let mut skip = vec![st.hp1_vol_path.clone()];
-                                if let Some(mv) = st.main_vol_path.clone() {
-                                    skip.push(mv);
-                                }
-                                if let Some(root) = st.root.as_ref() {
-                                    restore_cmds = direct_usb::collect_hotplug_restore(root, &prev_tree, &skip);
-                                }
-                                if let Some(root) = st.root.as_mut() {
-                                    for (p, v) in &restore_cmds {
-                                        if let Some(n) = root.get_path_mut(p) {
-                                            n.props.insert("value".into(), v.clone());
+                            if from_boot_reload {
+                                // User explicitly loaded hardware flash Boot State: adopt the loaded
+                                // values instead of overwriting them with `prev_tree` / `saved_session_tree`.
+                                st.config.direct_usb.eq_bypass.clear();
+                                st.config.direct_usb.input_polarity.clear();
+                                st.config.direct_usb.comp_blend.clear();
+                                st.config.direct_usb.input_stereo_links.clear();
+                                st.config.direct_usb.reverb_decay = None;
+                                st.config.direct_usb.reverb_damping = None;
+                                st.config.direct_usb.reverb_blend = None;
+                                let _ = st.sync_mixer_settings_from_tree(true);
+                                st.config.direct_usb.initialized = true;
+                                st.save_current_config();
+                            } else {
+                                // Hot-plug or PC restart: restore the user's saved live session back onto
+                                // the unit (never restores 48V; skips MainVol/HP1Vol unless VolRecall == 1).
+                                if let Some(prev_tree) = prev_tree {
+                                    let mut skip = Vec::new();
+                                    if st.config.direct_usb.vol_recall == 0 {
+                                        skip.push(st.hp1_vol_path.clone());
+                                        if let Some(mv) = st.main_vol_path.clone() {
+                                            skip.push(mv);
                                         }
                                     }
+                                    if let Some(root) = st.root.as_ref() {
+                                        restore_cmds = direct_usb::collect_hotplug_restore(root, &prev_tree, &skip);
+                                    }
+                                    let hp1_p = st.hp1_vol_path.clone();
+                                    let mv_p = st.main_vol_path.clone();
+                                    let mut restored_hp1_db: Option<f64> = None;
+                                    if let Some(root) = st.root.as_mut() {
+                                        for (p, v) in &restore_cmds {
+                                            let safe_v = if *p == hp1_p || mv_p.as_ref() == Some(p) {
+                                                v.as_f64().map(|d| JuceVar::Double(d.clamp(-128.0, 0.0))).unwrap_or_else(|| v.clone())
+                                            } else {
+                                                v.clone()
+                                            };
+                                            if *p == hp1_p {
+                                                if let Some(db) = safe_v.as_f64() {
+                                                    restored_hp1_db = Some(db);
+                                                }
+                                            }
+                                            if let Some(n) = root.get_path_mut(p) {
+                                                n.props.insert("value".into(), safe_v);
+                                            }
+                                        }
+                                    }
+                                    if let Some(db) = restored_hp1_db {
+                                        st.current_db = db;
+                                    }
+                                    for (p, v) in &restore_cmds {
+                                        let _ = st.record_engine_setting(p, v);
+                                    }
                                 }
-                            }
-                            if !st.config.direct_usb.initialized {
+                                let seeded = st.sync_mixer_settings_from_tree(false);
                                 st.config.direct_usb.initialized = true;
+                                let _ = seeded;
                                 st.save_current_config();
                             }
                             let restore_tree = if restore_cmds.is_empty() { None } else { st.root.clone() };
@@ -3771,7 +4490,9 @@ async fn run_direct_usb_session(
                                     }
                                 }
                                 if is_sr {
-                                    st.record_engine_setting(&path, &value);
+                                    if st.record_engine_setting(&path, &value) {
+                                        st.save_current_config();
+                                    }
                                 }
 
                                 if st.fn_active_path.as_ref() == Some(&path) {
@@ -3877,6 +4598,11 @@ async fn run_direct_usb_session(
                             if !dev_id.is_empty() {
                                 if let Some(root) = st.root.clone() {
                                     st.last_direct_trees.insert(dev_id, root);
+                                }
+                                if st.config.backend_mode == BackendMode::DirectUsb
+                                    && st.config.direct_usb.initialized
+                                {
+                                    st.save_current_config();
                                 }
                             }
                             WorkerProfiles::from_store(&st)
@@ -4051,6 +4777,7 @@ async fn run_adm_session(
     store: &Arc<Mutex<AdmStore>>,
     backend_info: &Arc<Mutex<BackendInfo>>,
 ) {
+    while cmd_rx.try_recv().is_ok() {}
     {
         let mut st = store.lock().await;
         st.available_devices.clear();
@@ -4062,14 +4789,15 @@ async fn run_adm_session(
         bi.active_engine = "adm".into();
         bi.device_id.clear();
         bi.serial.clear();
+        bi.device_name = "Audient".into();
         bi.clone()
     };
     let _ = app.emit("device-list", &Vec::<DeviceListEntry>::new());
     let _ = app.emit("backend-info", &adm_info);
 
-    ensure_audient_device_manager_running();
+    let _ = tokio::task::spawn_blocking(ensure_audient_device_manager_running).await;
 
-    let udp_sock = UdpSocket::bind("0.0.0.0:0").await.ok();
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.ok();
     let udp_port = udp_sock
         .as_ref()
         .and_then(|s| s.local_addr().ok())
@@ -4078,6 +4806,7 @@ async fn run_adm_session(
     let mut seq: u16 = 1;
 
     while *mode_rx.borrow() == BackendMode::Adm {
+        while cmd_rx.try_recv().is_ok() {}
         let target = *addr_rx.borrow();
         let Some(addr) = target else {
             emit_disconnected(app, store).await;
@@ -4089,16 +4818,24 @@ async fn run_adm_session(
         };
 
         let loopback = SocketAddr::from(([127, 0, 0, 1], addr.port()));
-        let stream = match TcpStream::connect(loopback).await {
-            Ok(s) => Ok(s),
-            Err(_) => TcpStream::connect(addr).await,
+        let stream = tokio::select! {
+            res = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(loopback)) => {
+                match res {
+                    Ok(Ok(s)) => Ok(s),
+                    _ => Err(()),
+                }
+            }
+            _ = mode_rx.changed() => {
+                if *mode_rx.borrow() != BackendMode::Adm { break; }
+                Err(())
+            }
         };
 
         let Ok(mut stream) = stream else {
             emit_disconnected(app, store).await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = mode_rx.changed() => { break; }
+                _ = mode_rx.changed() => { if *mode_rx.borrow() != BackendMode::Adm { break; } }
             }
             continue;
         };
@@ -4106,24 +4843,27 @@ async fn run_adm_session(
         let _ = stream.set_nodelay(true);
 
         let mut handshake = HANDSHAKE;
-        if let Some(port) = udp_port {
-            handshake[40..42].copy_from_slice(&port.to_be_bytes());
-        }
+        handshake[40..42].copy_from_slice(&udp_port.unwrap_or(0).to_be_bytes());
         handshake[44..46].copy_from_slice(&0u16.to_be_bytes());
         handshake[60..66].copy_from_slice(&peer_id);
 
-        if stream.write_all(&handshake).await.is_err() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        if tokio::time::timeout(Duration::from_secs(2), stream.write_all(&handshake))
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true)
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = mode_rx.changed() => { if *mode_rx.borrow() != BackendMode::Adm { break; } }
+            }
             continue;
         }
 
-        store.lock().await.connected = true;
         {
             let mut bi = backend_info.lock().await;
             bi.active_engine = "adm".into();
             let _ = app.emit("backend-info", &*bi);
         }
-        let _ = app.emit("adm-status", true);
 
         let (mut reader, mut writer) = stream.into_split();
         let mut tcp_buf = Vec::with_capacity(262_144);
@@ -4156,10 +4896,12 @@ async fn run_adm_session(
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Ok((n, _)) = udp_res {
-                        if let Some(mf) = parse_meter_packet(&udp_buf[..n]) {
-                            let _ = app.emit("meter-levels", mf.main_stereo());
-                            let _ = app.emit("meter-frame", &mf);
+                    if let Ok((n, src)) = udp_res {
+                        if src.ip().is_loopback() {
+                            if let Some(mf) = parse_meter_packet(&udp_buf[..n]) {
+                                let _ = app.emit("meter-levels", mf.main_stereo());
+                                let _ = app.emit("meter-frame", &mf);
+                            }
                         }
                     }
                 }
@@ -4168,12 +4910,19 @@ async fn run_adm_session(
                     if cmd.prop.starts_with("__hw_") {
                         continue;
                     }
+                    if store.lock().await.device_path.is_none() {
+                        continue;
+                    }
                     let now = Instant::now();
                     if pending.is_empty() && now.duration_since(last_flush) >= MIN_FLUSH_INTERVAL {
                         let pkt = encode_property_change(&cmd.path, &cmd.prop, &cmd.value, seq);
                         seq = seq.wrapping_add(1);
                         last_flush = now;
-                        if writer.write_all(&pkt).await.is_err() {
+                        if tokio::time::timeout(Duration::from_secs(2), writer.write_all(&pkt))
+                            .await
+                            .map(|r| r.is_err())
+                            .unwrap_or(true)
+                        {
                             break;
                         }
                     } else {
@@ -4196,7 +4945,11 @@ async fn run_adm_session(
                             out.extend_from_slice(&pkt);
                         }
                         last_flush = Instant::now();
-                        if writer.write_all(&out).await.is_err() {
+                        if tokio::time::timeout(Duration::from_secs(2), writer.write_all(&out))
+                            .await
+                            .map(|r| r.is_err())
+                            .unwrap_or(true)
+                        {
                             break;
                         }
                     }
@@ -4499,6 +5252,7 @@ pub fn run() {
             resize_compact_window,
             set_always_on_top,
             minimize_window,
+            set_ui_visible,
             get_window_state,
             toggle_maximize_window,
             toggle_fullscreen_window,
@@ -4516,9 +5270,10 @@ pub fn run() {
                 .app_config_dir()
                 .ok()
                 .map(|d| d.join("config.json"));
-            let adm_store = AdmStore::new(config_path);
+            let mut adm_store = AdmStore::new(config_path);
             let direct_ok = is_driver_dll_available();
             let initial_mode = if adm_store.config.backend_mode == BackendMode::DirectUsb && !direct_ok {
+                adm_store.config.backend_mode = BackendMode::Adm;
                 BackendMode::Adm
             } else {
                 adm_store.config.backend_mode
@@ -4586,7 +5341,7 @@ pub fn run() {
                     let pinned_compact = saved_ui_prefs
                         .get("pinnedCompact")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     let _ = window.set_always_on_top(pinned_compact);
 
                     if let (Some(sx), Some(sy)) = (saved_layout.compact.x, saved_layout.compact.y) {
@@ -4704,67 +5459,73 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                     if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                        if let Ok(min) = wv.is_minimized() {
+                            if min {
+                                UI_SURFACE_ACTIVE.store(false, Ordering::Relaxed);
+                            } else if wv.is_visible().unwrap_or(true) {
+                                UI_SURFACE_ACTIVE.store(true, Ordering::Relaxed);
+                            }
+                        }
                         let _ = emit_window_state_if_changed(&wv, false);
                         schedule_window_layout_save(wv);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                let state = window.state::<AppState>();
-                let pref_key = close_action_pref_key();
-                // Read geometry first (we're on the main thread, so getters are direct),
-                // then take the store lock only for the in-memory merge + save.
-                let snap = window
-                    .app_handle()
-                    .get_webview_window(window.label())
-                    .map(|wv| snapshot_window_bounds(&wv));
-                let close_action = {
-                    let mut st = state.store.blocking_lock();
-                    if let Some(ref s) = snap {
-                        apply_window_bounds(s, &mut st.config);
-                    }
-                    st.save_current_config();
-                    st.config
-                        .ui_prefs
-                        .get(pref_key)
-                        .or_else(|| {
-                            #[cfg(not(target_os = "macos"))]
-                            {
-                                st.config.ui_prefs.get("closeAction")
-                            }
-                            #[cfg(target_os = "macos")]
-                            {
-                                None
-                            }
-                        })
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                };
-                match close_action.as_deref() {
-                    Some("tray") => {
-                        api.prevent_close();
-                        let _ = state.cmd_tx.send(OutboundPropertyChange {
-                            path: Vec::new(),
-                            prop: "__hw_save_boot".to_string(),
-                            value: JuceVar::Int(1),
-                        });
-                        let _ = window.hide();
-                        #[cfg(target_os = "macos")]
-                        {
-                            let _ = window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
-                        }
-                    }
-                    Some("quit") => {
-                        // Never let the main window close on its own: the hidden tray-menu window
-                        // would keep the process alive headless. Quit the whole app cleanly instead.
-                        api.prevent_close();
-                        let app = window.app_handle().clone();
-                        tauri::async_runtime::spawn(finish_quit(app));
-                    }
-                    _ => {
-                        api.prevent_close();
-                        let _ = window.emit("request-close-prompt", ());
-                    }
+                tauri::WindowEvent::Focused(true) => {
+                    UI_SURFACE_ACTIVE.store(true, Ordering::Relaxed);
                 }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // Always prevent synchronous close on the GUI thread and never call
+                    // `blocking_lock()` on `state.store` (prevents main-thread Win32 deadlocks).
+                    api.prevent_close();
+                    let pref_key = close_action_pref_key();
+                    let snap = window
+                        .app_handle()
+                        .get_webview_window(window.label())
+                        .map(|wv| snapshot_window_bounds(&wv));
+                    let app_handle = window.app_handle().clone();
+                    let win_clone = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let close_action = {
+                            let state = app_handle.state::<AppState>();
+                            let mut st = state.store.lock().await;
+                            if let Some(ref s) = snap {
+                                apply_window_bounds(s, &mut st.config);
+                            }
+                            st.save_current_config();
+                            st.config
+                                .ui_prefs
+                                .get(pref_key)
+                                .or_else(|| {
+                                    #[cfg(not(target_os = "macos"))]
+                                    {
+                                        st.config.ui_prefs.get("closeAction")
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        None
+                                    }
+                                })
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        };
+                        match close_action.as_deref() {
+                            Some("tray") => {
+                                UI_SURFACE_ACTIVE.store(false, Ordering::Relaxed);
+                                let _ = win_clone.hide();
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let _ = app_handle
+                                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                                }
+                            }
+                            Some("quit") => {
+                                finish_quit(app_handle).await;
+                            }
+                            _ => {
+                                let _ = win_clone.emit("request-close-prompt", ());
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }

@@ -4,6 +4,7 @@
 // Optical Input (ADAT/SPDIF), Global Mute, Show Preamp Trim, Front Panel Meter
 
 import { createKnob } from "../components/knob.js";
+import { wireUpdateCheckButton } from "../components/tactile.js";
 import { THEMES, COMPACT_LED_MODES, applyThemeToDocument, getVisibleThemes } from "../themes.js";
 import { checkForGithubUpdate } from "../updater.js";
 import { pathKey } from "../store.js";
@@ -74,7 +75,7 @@ export function createSettingsView(container, store, callbacks = {}) {
   container.innerHTML = `
     <div class="view-header">
       <div>
-        <h2 class="view-title">SETTINGS</h2>
+        <h2 class="view-title">Settings</h2>
         <p class="view-subtitle">Global Audio Engine, Studio Themes, Monitor Preferences &amp; Hardware Configuration</p>
       </div>
     </div>
@@ -94,7 +95,31 @@ export function createSettingsView(container, store, callbacks = {}) {
   const monCol = container.querySelector("#monSettingsCol");
   const devCol = container.querySelector("#devSettingsCol");
 
+  let themeCardMountedForMac = null;
+
+  function syncThemeStudio() {
+    if (themeCardMountedForMac !== isMacOS) {
+      renderThemeStudio();
+      return;
+    }
+    const curTheme = store.getUiPref("theme", isMacOS ? "liquidglass" : "obsidian");
+    const curCompactLed = store.getUiPref("compactTheme", "white");
+    const rmsOn = store.getUiPref("rmsMeters", true) !== false;
+    const hotkeysOn = store.getUiPref("hotkeysEnabled", true) !== false;
+    const compactWaveOn = store.getUiPref("compactWave", true) !== false;
+
+    const selTheme = themeCard.querySelector("#setThemeSelect");
+    if (selTheme && selTheme.value !== curTheme) selTheme.value = curTheme;
+    themeCard.querySelectorAll("#setCompactLedSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.led === curCompactLed);
+    });
+    themeCard.querySelector("#togRmsMeters")?.classList.toggle("on", rmsOn);
+    themeCard.querySelector("#togCompactWave")?.classList.toggle("on", compactWaveOn);
+    themeCard.querySelector("#togHotkeys")?.classList.toggle("on", hotkeysOn);
+  }
+
   function renderThemeStudio() {
+    themeCardMountedForMac = isMacOS;
     const curTheme = store.getUiPref("theme", isMacOS ? "liquidglass" : "obsidian");
     const curCompactLed = store.getUiPref("compactTheme", "white");
     const rmsOn = store.getUiPref("rmsMeters", true) !== false;
@@ -106,7 +131,7 @@ export function createSettingsView(container, store, callbacks = {}) {
     themeCard.innerHTML = `
       <div class="theme-card-head">
         <div>
-          <div class="dock-title">APPEARANCE &amp; STUDIO WORKFLOW</div>
+          <div class="dock-title">Appearance &amp; Studio Workflow</div>
           <div class="set-row-desc">Console theme, compact LED palette, metering, and studio hotkeys</div>
         </div>
         <div class="theme-card-controls">
@@ -123,7 +148,7 @@ export function createSettingsView(container, store, callbacks = {}) {
           </div>
           <div class="theme-sub-ctrl">
             <span class="micro-label">COMPACT LEDS</span>
-            <div class="seg-group" id="setCompactLedSeg">
+            <div class="seg-group" id="setCompactLedSeg" data-pill-key="compact-led">
               ${COMPACT_LED_MODES.map(
                 (m) => `<button type="button" class="seg-btn ${m.id === curCompactLed ? "active" : ""}" data-led="${m.id}">${m.label}</button>`
               ).join("")}
@@ -165,7 +190,7 @@ export function createSettingsView(container, store, callbacks = {}) {
       applyThemeToDocument(id);
       store.saveUiPref("theme", id);
       if (callbacks.onThemeChange) callbacks.onThemeChange(id);
-      renderThemeStudio();
+      syncThemeStudio();
     });
 
     const ledBtns = Array.from(themeCard.querySelectorAll("#setCompactLedSeg .seg-btn"));
@@ -211,6 +236,35 @@ export function createSettingsView(container, store, callbacks = {}) {
     paramBindings.get(k).push(fn);
   }
 
+  function bindUpdateCheckBtn(btn, statusEl, invoke) {
+    if (!btn) return;
+    wireUpdateCheckButton(btn, {
+      statusEl,
+      currentVersion: () => appVersion,
+      initialResult: lastUpdateCheck,
+      onResult: (res) => {
+        lastUpdateCheck = res;
+      },
+      checkFn: () => checkForGithubUpdate(appVersion, isMacOS),
+      onUpdateFn: invoke
+        ? async (res) => {
+            const targetUrl = res?.downloadUrl || res?.releaseUrl || "";
+            if (!targetUrl) return "browser";
+            try {
+              return await invoke("install_app_update", {
+                portableUrl: res.portableUrl || "",
+                setupUrl: res.setupUrl || "",
+                fallbackUrl: targetUrl,
+              });
+            } catch {
+              invoke("open_external_url", { url: targetUrl }).catch(() => {});
+              return "browser";
+            }
+          }
+        : null,
+    });
+  }
+
   function rebuild() {
     if (unsubFnMode) {
       unsubFnMode();
@@ -234,11 +288,13 @@ export function createSettingsView(container, store, callbacks = {}) {
     if (!p.system || !p.monitorControl) {
       topStrip.innerHTML = `<div class="phase-placeholder" style="grid-column: 1 / -1;"><span class="phase-tag">SETTINGS</span><h3>Waiting for device…</h3></div>`;
       monCol.innerHTML = `
-        <div class="dock-title">MONITOR SETTINGS</div>
+        <div class="dock-title">Monitor Settings</div>
         <div class="phase-placeholder"><span class="phase-tag">NO DEVICE</span><h3>Connect an Audient iD MK3</h3><p>Monitor level, Dim, Ref, Talkback, and Function button settings appear once connected.</p></div>
       `;
+      const curPosMode = store.getUiPref("compactPositionMode", "anchor_right") === "remember" ? "remember" : "anchor_right";
+      const curClose = getSavedCloseAction();
       devCol.innerHTML = `
-        <div class="dock-title">APP &amp; SOFTWARE SETTINGS</div>
+        <div class="dock-title">App &amp; Software Settings</div>
         <div class="settings-card-row">
           <div>
             <div class="set-row-title">Hardware Engine</div>
@@ -251,11 +307,35 @@ export function createSettingsView(container, store, callbacks = {}) {
         </div>
         <div class="settings-card-row">
           <div>
+            <div class="set-row-title">Compact Position</div>
+            <div class="set-row-desc single-line-desc">Collapse to window top-right or remember last spot</div>
+          </div>
+          <div class="seg-group" id="compactPosSeg" data-pill-key="compact-pos">
+            <button type="button" class="seg-btn ${curPosMode === "anchor_right" ? "active" : ""}" data-val="anchor_right">TOP-RIGHT</button>
+            <button type="button" class="seg-btn ${curPosMode === "remember" ? "active" : ""}" data-val="remember">REMEMBER</button>
+          </div>
+        </div>
+        <div class="settings-card-row">
+          <div>
+            <div class="set-row-title">Close Button (×)</div>
+            <div class="set-row-desc" id="closeActionDesc">${
+              isMacOS
+                ? "Choose whether pressing × hides to the top menu bar or quits the app"
+                : "Choose whether pressing × minimizes to the system tray or quits the app"
+            }</div>
+          </div>
+          <div class="seg-group" id="closeActionSeg" data-pill-key="close-action">
+            <button type="button" class="seg-btn ${curClose === "tray" ? "active" : ""}" data-val="tray" id="btnCloseOptTray">${isMacOS ? "MENU BAR" : "TRAY"}</button>
+            <button type="button" class="seg-btn ${curClose === "quit" ? "active" : ""}" data-val="quit">QUIT</button>
+          </div>
+        </div>
+        <div class="settings-card-row">
+          <div>
             <div class="set-row-title">Software Updates</div>
             <div class="set-row-desc" id="updateStatusDesc"></div>
           </div>
-          <button type="button" class="mini-pill-btn hw-mem-btn${
-            lastUpdateCheck?.status === "available" ? " is-confirmed is-pulsing" : ""
+          <button type="button" class="mini-pill-btn hw-mem-btn ui-btn--row${
+            lastUpdateCheck?.status === "available" ? " is-flash-ok" : ""
           }" id="btnCheckUpdates">${
             lastUpdateCheck?.status === "available" ? "UPDATE" : "CHECK"
           }</button>
@@ -263,9 +343,27 @@ export function createSettingsView(container, store, callbacks = {}) {
       `;
       const selOfflineEngine = devCol.querySelector("#setOfflineEngine");
       const updateStatusDesc = devCol.querySelector("#updateStatusDesc");
+      const closeActionDesc = devCol.querySelector("#closeActionDesc");
+      const btnCloseOptTray = devCol.querySelector("#btnCloseOptTray");
       if (updateStatusDesc) {
         updateStatusDesc.textContent = lastUpdateCheck?.message || `iD Interface v${appVersion} · Checks GitHub Releases`;
       }
+      const offlinePosBtns = Array.from(devCol.querySelectorAll("#compactPosSeg .seg-btn"));
+      offlinePosBtns.forEach((b) => {
+        b.addEventListener("click", () => {
+          const next = b.dataset.val === "remember" ? "remember" : "anchor_right";
+          store.saveUiPref("compactPositionMode", next);
+          offlinePosBtns.forEach((btn) => btn.classList.toggle("active", btn.dataset.val === next));
+        });
+      });
+      const offlineCloseBtns = Array.from(devCol.querySelectorAll("#closeActionSeg .seg-btn"));
+      offlineCloseBtns.forEach((b) => {
+        b.addEventListener("click", () => {
+          store.saveUiPref(getClosePrefKey(), b.dataset.val);
+          offlineCloseBtns.forEach((btn) => btn.classList.toggle("active", btn.dataset.val === b.dataset.val));
+          window.dispatchEvent(new CustomEvent("close-action-changed", { detail: b.dataset.val }));
+        });
+      });
       const btnCheckUpdates = devCol.querySelector("#btnCheckUpdates");
       if (invoke) {
         invoke("get_backend_info")
@@ -281,65 +379,23 @@ export function createSettingsView(container, store, callbacks = {}) {
                 directOpt.textContent = "Direct USB (Unavailable)";
               }
             }
+            if (btnCloseOptTray) btnCloseOptTray.textContent = isMacOS ? "MENU BAR" : "TRAY";
+            if (closeActionDesc) {
+              closeActionDesc.textContent = isMacOS
+                ? "Choose whether pressing × hides to the top menu bar or quits the app"
+                : "Choose whether pressing × minimizes to the system tray or quits the app";
+            }
             if (updateStatusDesc && !lastUpdateCheck) {
               updateStatusDesc.textContent = `iD Interface v${appVersion} · Checks GitHub Releases`;
             }
+            syncThemeStudio();
           })
           .catch(() => {});
         selOfflineEngine?.addEventListener("change", () => {
           invoke("set_backend_mode", { mode: selOfflineEngine.value }).catch(() => {});
         });
       }
-      btnCheckUpdates?.addEventListener("click", async () => {
-        if (lastUpdateCheck?.status === "available" && lastUpdateCheck.downloadUrl && invoke) {
-          btnCheckUpdates.disabled = true;
-          btnCheckUpdates.textContent = "UPDATING…";
-          if (updateStatusDesc) updateStatusDesc.textContent = `Downloading v${lastUpdateCheck.latestVersion} & restarting…`;
-          const restoreBtn = (openedBrowser = false) => {
-            btnCheckUpdates.disabled = false;
-            btnCheckUpdates.textContent = "UPDATE";
-            if (openedBrowser && updateStatusDesc) {
-              updateStatusDesc.textContent = `Opened v${lastUpdateCheck.latestVersion} download page in browser`;
-            }
-          };
-          try {
-            const outcome = await invoke("install_app_update", {
-              portableUrl: lastUpdateCheck.portableUrl || "",
-              setupUrl: lastUpdateCheck.setupUrl || "",
-              fallbackUrl: lastUpdateCheck.downloadUrl || lastUpdateCheck.releaseUrl || "",
-            });
-            if (outcome === "browser") {
-              restoreBtn(true);
-            } else {
-              setTimeout(() => restoreBtn(false), 3500);
-            }
-          } catch {
-            restoreBtn(true);
-            invoke("open_external_url", { url: lastUpdateCheck.downloadUrl }).catch(() => {});
-          }
-          return;
-        }
-        btnCheckUpdates.textContent = "CHECKING…";
-        const res = await checkForGithubUpdate(appVersion, isMacOS);
-        lastUpdateCheck = res;
-        if (updateStatusDesc) updateStatusDesc.textContent = res.message;
-        if (res.status === "available") {
-          btnCheckUpdates.textContent = "UPDATE";
-          btnCheckUpdates.classList.add("is-confirmed", "is-pulsing");
-        } else if (res.status === "up_to_date") {
-          btnCheckUpdates.textContent = "LATEST ✓";
-          btnCheckUpdates.classList.add("is-confirmed");
-          setTimeout(() => {
-            btnCheckUpdates.textContent = "CHECK";
-            btnCheckUpdates.classList.remove("is-confirmed");
-          }, 2200);
-        } else {
-          btnCheckUpdates.textContent = res.status === "unconfigured" ? "NO REPO" : "OFFLINE";
-          setTimeout(() => {
-            btnCheckUpdates.textContent = "CHECK";
-          }, 2200);
-        }
-      });
+      bindUpdateCheckBtn(btnCheckUpdates, updateStatusDesc, invoke);
       return;
     }
 
@@ -434,7 +490,7 @@ export function createSettingsView(container, store, callbacks = {}) {
 
     // --- Left Column: Monitor Settings ---
     monCol.innerHTML = `
-      <div class="dock-title">MONITOR SETTINGS</div>
+      <div class="dock-title">Monitor Settings</div>
 
       <div class="settings-knob-pair">
         <div class="settings-card-row knob-card">
@@ -471,7 +527,7 @@ export function createSettingsView(container, store, callbacks = {}) {
 
       <div class="settings-card-col">
         <div class="set-row-title">Mono Mode</div>
-        <div class="seg-group full-width" id="monoModeSeg">
+        <div class="seg-group full-width" id="monoModeSeg" data-pill-key="mono-mode">
           <button class="seg-btn" data-val="0">LEFT</button>
           <button class="seg-btn" data-val="1">CENTRE</button>
           <button class="seg-btn" data-val="2">RIGHT</button>
@@ -619,14 +675,14 @@ export function createSettingsView(container, store, callbacks = {}) {
     const showTrimPath = p.inputs ? store.findParamPath(p.inputs, "Trim") : null;
 
     devCol.innerHTML = `
-      <div class="dock-title">DEVICE SETTINGS</div>
+      <div class="dock-title">Device Settings</div>
 
       <div class="settings-card-row">
         <div>
           <div class="set-row-title">Optical Input</div>
           <div class="set-row-desc">Switch digital optical input between ADAT &amp; S/PDIF</div>
         </div>
-        <div class="seg-group" id="optModeSeg">
+        <div class="seg-group" id="optModeSeg" data-pill-key="opt-mode">
           <button class="seg-btn" data-val="0">ADAT</button>
           <button class="seg-btn" data-val="1">SPDIF</button>
         </div>
@@ -648,14 +704,30 @@ export function createSettingsView(container, store, callbacks = {}) {
         <button class="switch-toggle" id="togPreampTrim"></button>
       </div>
 
+      ${
+        p.fpMtrSrc
+          ? `
+      <div class="settings-card-row">
+        <div>
+          <div class="set-row-title">Front Panel Meters</div>
+          <div class="set-row-desc">Choose whether hardware LEDs meter Main Outputs or Inputs</div>
+        </div>
+        <div class="seg-group" id="fpMtrSeg" data-pill-key="fp-mtr">
+          <button type="button" class="seg-btn" data-val="0">MAIN OUT</button>
+          <button type="button" class="seg-btn" data-val="1">INPUTS</button>
+        </div>
+      </div>`
+          : ""
+      }
+
       <div class="settings-card-row" id="rowOnboardMemory">
         <div>
           <div class="set-row-title">Onboard Memory</div>
           <div class="set-row-desc single-line-desc" id="hwBootDesc">Save or reload running desk state on hardware flash</div>
         </div>
         <div class="rt-toggles" id="hwMemBtns">
-          <button type="button" class="mini-pill-btn hw-mem-btn" id="btnLoadBoot" title="Reload saved Boot State from hardware flash">RELOAD</button>
-          <button type="button" class="mini-pill-btn hw-mem-btn" id="btnSaveBoot" title="Save current live state to iD2 onboard flash">SAVE</button>
+          <button type="button" class="mini-pill-btn hw-mem-btn ui-btn--row" id="btnLoadBoot" title="Reload saved Boot State from hardware flash">RELOAD</button>
+          <button type="button" class="mini-pill-btn hw-mem-btn ui-btn--row" id="btnSaveBoot" title="Save current live state to iD2 onboard flash">SAVE</button>
         </div>
       </div>
 
@@ -664,7 +736,7 @@ export function createSettingsView(container, store, callbacks = {}) {
           <div class="set-row-title">Compact Position</div>
           <div class="set-row-desc single-line-desc">Collapse to window top-right or remember last spot</div>
         </div>
-        <div class="seg-group" id="compactPosSeg">
+        <div class="seg-group" id="compactPosSeg" data-pill-key="compact-pos">
           <button type="button" class="seg-btn" data-val="anchor_right">TOP-RIGHT</button>
           <button type="button" class="seg-btn" data-val="remember">REMEMBER</button>
         </div>
@@ -679,7 +751,7 @@ export function createSettingsView(container, store, callbacks = {}) {
               : "Choose whether pressing × minimizes to the system tray or quits the app"
           }</div>
         </div>
-        <div class="seg-group" id="closeActionSeg">
+        <div class="seg-group" id="closeActionSeg" data-pill-key="close-action">
           <button type="button" class="seg-btn" data-val="tray" id="btnCloseOptTray">${isMacOS ? "MENU BAR" : "TRAY"}</button>
           <button type="button" class="seg-btn" data-val="quit">QUIT</button>
         </div>
@@ -691,8 +763,8 @@ export function createSettingsView(container, store, callbacks = {}) {
           <div class="set-row-desc single-line-desc" id="updateStatusDesc"></div>
         </div>
         <div class="rt-toggles">
-          <button type="button" class="mini-pill-btn hw-mem-btn${
-            lastUpdateCheck?.status === "available" ? " is-confirmed is-pulsing" : ""
+          <button type="button" class="mini-pill-btn hw-mem-btn ui-btn--row${
+            lastUpdateCheck?.status === "available" ? " is-flash-ok" : ""
           }" id="btnCheckUpdates" title="Check GitHub Releases for a newer version">${
             lastUpdateCheck?.status === "available" ? "UPDATE" : "CHECK"
           }</button>
@@ -707,6 +779,17 @@ export function createSettingsView(container, store, callbacks = {}) {
     };
     optBtns.forEach((b) => b.addEventListener("click", () => optModePath && store.setParam(optModePath, Number(b.dataset.val))));
     bind(optModePath, syncOpt);
+
+    const fpBtns = Array.from(devCol.querySelectorAll("#fpMtrSeg .seg-btn"));
+    if (fpBtns.length && p.fpMtrSrc) {
+      const syncFp = () => {
+        const v = Number(store.getVal(p.fpMtrSrc, 0));
+        fpBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.val) === v));
+      };
+      fpBtns.forEach((b) => b.addEventListener("click", () => store.setParam(p.fpMtrSrc, Number(b.dataset.val))));
+      bind(p.fpMtrSrc, syncFp);
+      syncFp();
+    }
     syncOpt();
 
     const togGM = devCol.querySelector("#togGlobalMute");
@@ -751,15 +834,15 @@ export function createSettingsView(container, store, callbacks = {}) {
       const st = memBtnState.get(btn.id);
       clearTimeout(btn._animTimer);
       if (st && st.expiresAt > Date.now()) {
-        btn.classList.remove("is-confirmed", "is-error", "is-pulsing");
+        btn.classList.remove("is-confirmed", "is-error", "is-flash-ok", "is-flash-danger", "is-pulsing");
         if (withPulse) void btn.offsetWidth;
         btn.textContent = st.feedbackLabel;
-        btn.classList.add(st.ok ? "is-confirmed" : "is-error");
+        btn.classList.add(st.ok ? "is-confirmed" : "is-error", st.ok ? "is-flash-ok" : "is-flash-danger");
         if (withPulse) btn.classList.add("is-pulsing");
         btn._animTimer = setTimeout(() => {
           memBtnState.delete(btn.id);
           if (!btn.isConnected) return;
-          btn.classList.remove("is-confirmed", "is-error", "is-pulsing");
+          btn.classList.remove("is-confirmed", "is-error", "is-flash-ok", "is-flash-danger", "is-pulsing");
           btn.textContent = st.restLabel;
         }, Math.max(50, st.expiresAt - Date.now()));
       }
@@ -854,50 +937,7 @@ export function createSettingsView(container, store, callbacks = {}) {
       })
     );
 
-    btnCheckUpdates?.addEventListener("click", async () => {
-      if (lastUpdateCheck?.status === "available" && lastUpdateCheck.downloadUrl && invoke) {
-        btnCheckUpdates.disabled = true;
-        btnCheckUpdates.textContent = "UPDATING…";
-        if (updateStatusDesc) updateStatusDesc.textContent = `Downloading v${lastUpdateCheck.latestVersion} & restarting…`;
-        const restoreBtn = (openedBrowser = false) => {
-          btnCheckUpdates.disabled = false;
-          btnCheckUpdates.textContent = "UPDATE";
-          if (openedBrowser && updateStatusDesc) {
-            updateStatusDesc.textContent = `Opened v${lastUpdateCheck.latestVersion} download page in browser`;
-          }
-        };
-        try {
-          const outcome = await invoke("install_app_update", {
-            portableUrl: lastUpdateCheck.portableUrl || "",
-            setupUrl: lastUpdateCheck.setupUrl || "",
-            fallbackUrl: lastUpdateCheck.downloadUrl || lastUpdateCheck.releaseUrl || "",
-          });
-          if (outcome === "browser") {
-            restoreBtn(true);
-          } else {
-            setTimeout(() => restoreBtn(false), 3500);
-          }
-        } catch {
-          restoreBtn(true);
-          invoke("open_external_url", { url: lastUpdateCheck.downloadUrl }).catch(() => {});
-        }
-        return;
-      }
-      btnCheckUpdates.textContent = "CHECKING…";
-      const res = await checkForGithubUpdate(appVersion, isMacOS);
-      lastUpdateCheck = res;
-      if (updateStatusDesc) updateStatusDesc.textContent = res.message;
-      if (res.status === "available") {
-        btnCheckUpdates.textContent = "UPDATE";
-        btnCheckUpdates.classList.add("is-confirmed", "is-pulsing");
-      } else if (res.status === "up_to_date") {
-        animateMemBtn(btnCheckUpdates, "CHECK", "LATEST ✓", true);
-      } else if (res.status === "unconfigured") {
-        animateMemBtn(btnCheckUpdates, "CHECK", "NO REPO", false);
-      } else {
-        animateMemBtn(btnCheckUpdates, "CHECK", "OFFLINE", false);
-      }
-    });
+    bindUpdateCheckBtn(btnCheckUpdates, updateStatusDesc, invoke);
 
     syncPlatformSettingsUi();
   }
@@ -921,7 +961,7 @@ export function createSettingsView(container, store, callbacks = {}) {
   });
 
   store.onUiPrefs(() => {
-    renderThemeStudio();
+    syncThemeStudio();
     const cur = getSavedCloseAction();
     devCol.querySelectorAll("#closeActionSeg .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.val === cur);

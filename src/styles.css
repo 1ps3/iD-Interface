@@ -116,14 +116,14 @@ select {
 /* On Windows, Full Console Mode uses the native Windows DWM window frame
    (native theme border, native corners, native shadow & Snap/tiling integration — just like Discord/VS Code).
    Compact Mode stays transparent with its custom rounded hardware faceplate. */
-:root[data-platform="windows"]:not(.is-compact-mode),
-:root[data-platform="windows"]:not(.is-compact-mode) body,
-html.is-maximized,
-html.is-maximized body,
-html.is-fullscreen,
-html.is-fullscreen body,
-html.is-snapped,
-html.is-snapped body {
+:root[data-platform="windows"]:not(.is-compact-mode):not(.tray-menu-page):not(.ui-tray-page),
+:root[data-platform="windows"]:not(.is-compact-mode):not(.tray-menu-page):not(.ui-tray-page) body,
+html.is-maximized:not(.tray-menu-page):not(.ui-tray-page),
+html.is-maximized:not(.tray-menu-page):not(.ui-tray-page) body,
+html.is-fullscreen:not(.tray-menu-page):not(.ui-tray-page),
+html.is-fullscreen:not(.tray-menu-page):not(.ui-tray-page) body,
+html.is-snapped:not(.tray-menu-page):not(.ui-tray-page),
+html.is-snapped:not(.tray-menu-page):not(.ui-tray-page) body {
   background: var(--bg-shell);
 }
 
@@ -254,7 +254,7 @@ html.is-snapped body {
   transition: transform 90ms ease, border-color 150ms ease, box-shadow 150ms ease, color 150ms ease, background 150ms ease;
 }
 
-.hw-btn:hover {
+.hw-btn:hover:not(.is-active):not(.is-red):not(.is-mute):not(.is-purple):not(.is-amber):not(.is-green):not(.select-open) {
   color: #dcdce6;
   border-color: #363642;
 }
@@ -296,7 +296,8 @@ html.is-snapped body {
   box-shadow: 0 0 7px color-mix(in srgb, var(--btn-active, #c8cad2) 22%, transparent);
 }
 
-.hw-btn.is-red {
+.hw-btn.is-red,
+.hw-btn.is-mute {
   border-color: #b84a45;
   color: #e28681;
   background: rgba(184, 74, 69, 0.12);
@@ -568,7 +569,7 @@ html.is-snapped body {
 }
 
 .dock-wave-src {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-ui);
   font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.8px;
@@ -669,14 +670,14 @@ html.is-snapped body {
 }
 
 .icon-btn {
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 26px;
   border: none;
   background: transparent;
   color: #777777;
   font-size: 12px;
   line-height: 1;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -899,7 +900,8 @@ html.is-snapped body {
   background: transparent;
   border: none;
   color: #dcdcdc;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", "Segoe UI", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.2px;
@@ -995,7 +997,8 @@ html.is-snapped body {
 }
 
 .am-tick-label {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", "Segoe UI", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -1033,28 +1036,41 @@ html.is-snapped body {
 
 .topbar {
   position: relative;
-  height: 34px;
+  height: 46px;
   flex-shrink: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 10px 0 10px;
+  gap: 12px;
+  padding: 0 14px;
   background: transparent;
 }
 
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+  gap: 5px;
+  min-width: 0;
+  justify-self: start;
 }
 
 /* macOS uses native TitleBarStyle::Overlay traffic lights on the left;
    reserve space before the device pill and hide custom Windows min/max/close buttons. */
 :root[data-platform="macos"] .topbar {
-  height: 36px;
+  height: 38px;
   padding-left: 78px;
+}
+
+:root[data-platform="macos"] .brand-model,
+:root[data-platform="macos"] .telemetry-pill {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 9px;
+}
+
+:root[data-platform="macos"] .top-nav-tabs .nav-item {
+  height: 24px;
+  padding: 0 12px;
 }
 
 :root[data-platform="macos"] #btnMin,
@@ -1071,52 +1087,88 @@ html.is-snapped body {
 }
 
 .brand-model {
-  font-family: inherit;
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.7px;
+  letter-spacing: 0.75px;
+  text-transform: uppercase;
   color: #e4e4e8;
   background: var(--bg-inset);
   border: 1px solid var(--border);
-  padding: 2px 9px;
-  border-radius: 7px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
   pointer-events: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ui-status-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  flex-shrink: 0;
+  transition: background-color 180ms ease, box-shadow 180ms ease;
+}
+
+.ui-status-dot.connected,
+.ui-status-dot.is-ok {
+  background: #30d158;
+  box-shadow: 0 0 6px rgba(48, 209, 88, 0.55);
+}
+
+:root[data-theme="liquidglass"] .ui-status-dot.connected,
+:root[data-theme="liquidglass"] .ui-status-dot.is-ok {
+  box-shadow: none;
+}
+
+:root[data-theme="liquidglass"] .brand-model {
+  text-transform: none;
+  letter-spacing: -0.02px;
 }
 
 .top-nav-tabs {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
+  position: relative;
+  grid-column: 2;
+  justify-self: center;
   display: inline-flex;
   align-items: center;
   background: var(--bg-inset);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 2px;
+  padding: 3px;
   gap: 2px;
 }
 
 .top-nav-tabs .nav-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.9px;
-  padding: 4px 11px;
+  padding: 0 13px;
   border-radius: 7px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.top-nav-tabs .nav-item:hover {
+.top-nav-tabs .nav-item:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   color: #ffffff;
 }
 
-.top-nav-tabs .nav-item.active {
+.top-nav-tabs .nav-item.active,
+.top-nav-tabs .nav-item[aria-pressed="true"],
+.top-nav-tabs .nav-item[aria-selected="true"] {
   background: #ffffff;
   color: #111111;
 }
@@ -1124,19 +1176,26 @@ html.is-snapped body {
 .topbar-telemetry {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .telemetry-pill {
   font-family: inherit;
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 600;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.35px;
   color: var(--text-secondary);
   background: var(--bg-inset);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 2px 8px;
+  border-radius: 5px;
+  height: 20px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1156,7 +1215,8 @@ html.is-snapped body {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  min-width: 0;
+  justify-self: end;
 }
 
 #btnMax .ico-restore {
@@ -1276,7 +1336,7 @@ html.is-snapped body {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.action-btn:hover {
+.action-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]):not(.accent-btn):not(.danger-btn):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger):not(:disabled) {
   background: var(--bg-hover);
   color: #ffffff;
   border-color: var(--border-strong);
@@ -1496,11 +1556,13 @@ html.is-snapped body {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.seg-btn:hover {
+.seg-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   color: #cccccc;
 }
 
-.seg-btn.active {
+.seg-btn.active,
+.seg-btn[aria-pressed="true"],
+.seg-btn[aria-selected="true"] {
   background: #ffffff;
   color: #111111;
 }
@@ -1613,6 +1675,7 @@ html.is-snapped body {
 }
 
 .custom-select-group {
+  flex-shrink: 0;
   font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.9px;
@@ -1622,6 +1685,7 @@ html.is-snapped body {
 }
 
 .custom-select-opt {
+  flex-shrink: 0;
   width: 100%;
   text-align: left;
   border: 1px solid transparent;
@@ -1673,7 +1737,7 @@ html.is-snapped body {
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.mon-btn:hover {
+.mon-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]):not(:disabled) {
   background: var(--bg-hover);
   color: #ffffff;
   border-color: var(--border-strong);
@@ -1739,7 +1803,7 @@ html.is-snapped body {
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.mini-pill-btn:hover {
+.mini-pill-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]):not(.is-confirmed):not(.is-error):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger):not(:disabled) {
   color: #ffffff;
   background: var(--bg-hover);
   border-color: var(--border-strong);
@@ -1751,10 +1815,27 @@ html.is-snapped body {
   border-color: #ffffff;
 }
 
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mini-pill-btn.active:hover:not(.green-active):not(.danger-active):not(.solo-pill):not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mon-btn.active:hover:not(.danger-active):not(.solo-btn):not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .link-pill.active:hover:not(:disabled) {
+  background: #ffffff;
+  color: #111111;
+  border-color: #ffffff;
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.2), 0 2px 8px rgba(0, 0, 0, 0.34);
+}
+
 .mini-pill-btn.green-active.active {
   background: #3ee07f;
   color: #0d0d0d;
   border-color: #3ee07f;
+}
+
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mini-pill-btn.green-active.active:hover:not(:disabled) {
+  background: #3ee07f;
+  color: #0d0d0d;
+  border-color: #3ee07f;
+  filter: brightness(1.06);
+  box-shadow: 0 0 14px rgba(62, 224, 127, 0.36);
 }
 
 .mini-pill-btn.danger-active.active {
@@ -1763,10 +1844,22 @@ html.is-snapped body {
   border-color: var(--accent-danger);
 }
 
-.hw-mem-btn {
-  width: 82px;
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mini-pill-btn.danger-active.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mon-btn.danger-active.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .ms-btn.mute-btn.active:hover:not(:disabled) {
+  background: var(--accent-danger);
+  color: #ffffff;
+  border-color: var(--accent-danger);
+  filter: brightness(1.08);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent-danger) 38%, transparent);
+}
+
+.hw-mem-btn,
+.ui-btn--row {
+  min-width: 74px;
   height: 26px;
-  padding: 0 6px;
+  padding: 0 10px;
+  border-radius: 7px;
   line-height: 1;
   flex-shrink: 0;
   white-space: nowrap;
@@ -1774,6 +1867,11 @@ html.is-snapped body {
   align-items: center;
   justify-content: center;
   transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1), background 160ms ease, color 160ms ease, border-color 160ms ease, box-shadow 180ms ease;
+}
+
+.hw-mem-btn {
+  min-width: 82px;
+  padding: 0 8px;
 }
 
 .hw-mem-btn:active {
@@ -1923,14 +2021,26 @@ input[type="number"] {
   border-color: #ffffff;
 }
 
-.action-btn.accent-btn:hover {
-  background: #e6e6e6;
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.accent-btn:hover:not(:disabled) {
+  background: #ffffff;
+  color: #111111;
+  border-color: #ffffff;
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.2), 0 2px 8px rgba(0, 0, 0, 0.34);
 }
 
 .action-btn.danger-btn {
   background: var(--accent-danger);
   color: #ffffff;
   border-color: var(--accent-danger);
+}
+
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.danger-btn:hover:not(:disabled) {
+  background: var(--accent-danger);
+  color: #ffffff;
+  border-color: var(--accent-danger);
+  filter: brightness(1.08);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent-danger) 38%, transparent);
 }
 
 .seg-group.full-width {
@@ -2041,11 +2151,13 @@ input[type="number"] {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.bus-tab:hover {
+.bus-tab:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   color: #ffffff;
 }
 
-.bus-tab.active {
+.bus-tab.active,
+.bus-tab[aria-pressed="true"],
+.bus-tab[aria-selected="true"] {
   background: #ffffff;
   color: #111111;
 }
@@ -2668,7 +2780,7 @@ input[type="number"] {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.link-pill:hover {
+.link-pill:hover:not(.active):not(:disabled) {
   color: #ffffff;
   border-color: rgba(255, 255, 255, 0.24);
 }
@@ -2704,7 +2816,7 @@ input[type="number"] {
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.ms-btn:hover {
+.ms-btn:hover:not(.active):not(:disabled) {
   color: #ffffff;
   border-color: rgba(255, 255, 255, 0.2);
 }
@@ -2847,7 +2959,8 @@ input[type="number"] {
   display: flex;
   align-items: center;
   gap: 3px;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", "Segoe UI", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -2866,7 +2979,8 @@ input[type="number"] {
   height: 16px;
   line-height: 16px;
   flex-shrink: 0;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", "Segoe UI", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -3069,7 +3183,8 @@ input[type="number"] {
 }
 
 .hpf-freq-val {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -3350,7 +3465,8 @@ input[type="number"] {
   background: var(--dot-col, #ffffff);
   border: 2px solid #0a0a0c;
   color: #0b0b0d;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   font-weight: 800;
   line-height: 1;
@@ -3408,7 +3524,8 @@ input[type="number"] {
 
 .eq-axis-lbl {
   position: absolute;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -3453,7 +3570,7 @@ input[type="number"] {
   transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
 
-.preamp-eq-band-tile:hover {
+.preamp-eq-band-tile:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   border-color: #3c3c44;
   color: #ffffff;
 }
@@ -3472,7 +3589,8 @@ input[type="number"] {
 }
 
 .peq-tile-meta {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -3533,7 +3651,8 @@ input[type="number"] {
   position: absolute;
   top: 6px;
   left: 9px;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 9px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -3769,7 +3888,7 @@ input[type="number"] {
   transition: border-color 140ms ease, background-color 140ms ease, transform 100ms ease, box-shadow 140ms ease;
 }
 
-.rt-profile-card:hover {
+.rt-profile-card:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   border-color: var(--border-strong);
   transform: translateY(-1px);
 }
@@ -4536,7 +4655,7 @@ input[type="number"] {
   transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
 }
 
-.lb-src-btn:hover {
+.lb-src-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   border-color: var(--border-strong);
   color: #ffffff;
 }
@@ -5070,7 +5189,7 @@ input[type="number"] {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.tone-btn:hover {
+.tone-btn:hover:not(.active):not(:disabled) {
   color: #ffffff;
   background: #222222;
   border-color: var(--border-strong);
@@ -5113,7 +5232,7 @@ input[type="number"] {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.orbit-btn:hover {
+.orbit-btn:hover:not(.active):not(:disabled) {
   color: #e0e0e0;
   border-color: var(--border-strong);
 }
@@ -5191,7 +5310,7 @@ input[type="number"] {
 }
 
 .knob-sub-unit {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", "Segoe UI", sans-serif;
+  font-family: var(--font-ui);
   font-size: 8px;
   font-weight: 700;
   letter-spacing: 0.9px;
@@ -5223,7 +5342,8 @@ input[type="number"] {
   border: 1px solid var(--border);
   background: #131315;
   color: #8c8c8c;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
   font-weight: 700;
   padding: 4px 0;
@@ -5232,7 +5352,7 @@ input[type="number"] {
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.eq-band-pill:hover {
+.eq-band-pill:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {
   color: #ffffff;
   border-color: var(--border-strong);
 }
@@ -5299,7 +5419,8 @@ input[type="number"] {
 
 .eq-grid-lbl {
   fill: #555555;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8px;
   font-weight: 600;
 }
@@ -5343,7 +5464,8 @@ input[type="number"] {
   position: absolute;
   top: 5px;
   right: 8px;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 9px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -5431,7 +5553,8 @@ input[type="number"] {
 }
 
 .comp-gr-readout {
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -5452,7 +5575,8 @@ input[type="number"] {
 .comp-gr-ticks {
   display: flex;
   justify-content: space-between;
-  font-family: "Bahnschrift", "Segoe UI Variable Small", "Inter", sans-serif;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -6296,21 +6420,21 @@ input[type="number"] {
   color: #3a404d;
 }
 
-:root[data-light-ui="true"] .nav-item:hover,
-:root[data-light-ui="true"] .bus-tab:hover,
-:root[data-light-ui="true"] .seg-btn:hover,
-:root[data-light-ui="true"] .action-btn:hover,
-:root[data-light-ui="true"] .mon-btn:hover,
-:root[data-light-ui="true"] .ms-btn:hover,
-:root[data-light-ui="true"] .mini-pill-btn:hover,
-:root[data-light-ui="true"] .link-pill:hover,
+:root[data-light-ui="true"] .nav-item:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]),
+:root[data-light-ui="true"] .bus-tab:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]),
+:root[data-light-ui="true"] .seg-btn:hover:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]),
+:root[data-light-ui="true"] .action-btn:hover:not(.active):not(.accent-btn):not(.danger-btn):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger),
+:root[data-light-ui="true"] .mon-btn:hover:not(.active),
+:root[data-light-ui="true"] .ms-btn:hover:not(.active),
+:root[data-light-ui="true"] .mini-pill-btn:hover:not(.active):not(.is-confirmed):not(.is-error):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger),
+:root[data-light-ui="true"] .link-pill:hover:not(.active),
 :root[data-light-ui="true"] .telemetry-btn:hover,
 :root[data-light-ui="true"] .telemetry-btn.select-open,
-:root[data-light-ui="true"] .tone-btn:hover,
-:root[data-light-ui="true"] .orbit-btn:hover,
-:root[data-light-ui="true"] .eq-band-pill:hover,
-:root[data-light-ui="true"] .preamp-eq-band-tile:hover,
-:root[data-light-ui="true"] .lb-src-btn:hover {
+:root[data-light-ui="true"] .tone-btn:hover:not(.active),
+:root[data-light-ui="true"] .orbit-btn:hover:not(.active),
+:root[data-light-ui="true"] .eq-band-pill:hover:not(.active),
+:root[data-light-ui="true"] .preamp-eq-band-tile:hover:not(.active),
+:root[data-light-ui="true"] .lb-src-btn:hover:not(.active) {
   background: #dfe4ee;
   border-color: #b4bccb;
   color: #15171d;
@@ -6331,10 +6455,16 @@ input[type="number"] {
   border-color: #181a20;
 }
 
-:root[data-light-ui="true"] .action-btn.accent-btn:hover {
+:root[data-light-ui="true"] .action-btn.active:hover:not(:disabled),
+:root[data-light-ui="true"] .action-btn.accent-btn:hover:not(:disabled),
+:root[data-light-ui="true"] .mon-btn.active:hover:not(.danger-active):not(.solo-btn):not(:disabled),
+:root[data-light-ui="true"] .mini-pill-btn.active:hover:not(.green-active):not(.danger-active):not(.solo-pill):not(:disabled),
+:root[data-light-ui="true"] .link-pill.active:hover:not(:disabled),
+:root[data-light-ui="true"] .lb-src-btn.active:hover:not(:disabled) {
   background: #2b2f3a;
   color: #ffffff;
   border-color: #2b2f3a;
+  box-shadow: 0 2px 8px rgba(15, 20, 30, 0.16);
 }
 
 :root[data-light-ui="true"] .mini-pill-btn.green-active.active {
@@ -7148,10 +7278,10 @@ input[type="number"] {
 }
 
 /* =========================
-   THEMED SYSTEM TRAY CONTEXT MENU
+   THEMED SYSTEM TRAY CONTEXT MENU (Design System v2 Parity: .ui-tray-* & .tray-menu-*)
    ========================= */
-html.tray-menu-page,
-html.tray-menu-page body {
+html.ui-tray-page,
+html.tray-menu-page {
   background: transparent !important;
   overflow: hidden;
   width: 100%;
@@ -7160,13 +7290,22 @@ html.tray-menu-page body {
   padding: 0;
 }
 
+html.ui-tray-page body,
+html.tray-menu-page body,
+.ui-tray-body,
 .tray-menu-body {
+  background: transparent !important;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   display: flex;
   align-items: stretch;
   justify-content: stretch;
   padding: 6px;
 }
 
+.ui-tray-card,
 .tray-menu-card {
   width: 100%;
   height: 100%;
@@ -7185,6 +7324,7 @@ html.tray-menu-page body {
   color: var(--text-primary);
 }
 
+.ui-tray-head,
 .tray-menu-head {
   display: flex;
   align-items: center;
@@ -7205,23 +7345,28 @@ html.tray-menu-page body {
   box-shadow: 0 0 7px color-mix(in srgb, var(--accent-ok) 65%, transparent);
 }
 
+.ui-tray-title,
 .tray-device-name {
   font-family: var(--font-display);
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 1.2px;
+  text-transform: uppercase;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.ui-tray-sep,
 .tray-menu-sep {
   height: 1px;
   margin: 3px 4px;
   background: var(--border);
+  border: none;
 }
 
+.ui-tray-item,
 .tray-menu-item {
   width: 100%;
   height: 30px;
@@ -7239,28 +7384,34 @@ html.tray-menu-page body {
   letter-spacing: 0.1px;
   cursor: pointer;
   text-align: left;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  isolation: isolate;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease, transform 90ms ease;
 }
 
+.ui-tray-item:hover,
 .tray-menu-item:hover {
   background: var(--bg-hover);
   border-color: var(--border);
 }
 
+.ui-tray-item:active,
 .tray-menu-item:active {
   transform: scale(0.99);
 }
 
+.ui-tray-ico,
 .tray-ico {
   color: var(--text-secondary);
   flex-shrink: 0;
   transition: color 110ms ease;
 }
 
+.ui-tray-item:hover .ui-tray-ico,
 .tray-menu-item:hover .tray-ico {
   color: var(--text-primary);
 }
 
+.ui-tray-label,
 .tray-item-label {
   flex: 1 1 auto;
   min-width: 0;
@@ -7269,8 +7420,10 @@ html.tray-menu-page body {
   text-overflow: ellipsis;
 }
 
+.ui-tray-pill,
 .tray-pill {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.6px;
@@ -7282,26 +7435,36 @@ html.tray-menu-page body {
   flex-shrink: 0;
 }
 
+.ui-tray-item.is-muted .ui-tray-ico,
 .tray-menu-item.is-muted .tray-ico {
   color: var(--accent-danger);
 }
 
+.ui-tray-item.is-muted .ui-tray-pill,
 .tray-menu-item.is-muted .tray-pill {
   background: rgba(255, 90, 82, 0.18);
   border-color: rgba(255, 90, 82, 0.45);
   color: var(--accent-danger);
 }
 
+.ui-tray-item.is-danger,
+.tray-menu-item.is-danger {
+  --flash-tone: var(--accent-danger);
+}
+
+.ui-tray-item.is-danger:hover,
 .tray-menu-item.is-danger:hover {
   background: rgba(255, 90, 82, 0.16);
   border-color: rgba(255, 90, 82, 0.36);
   color: #ff7a73;
 }
 
+.ui-tray-item.is-danger:hover .ui-tray-ico,
 .tray-menu-item.is-danger:hover .tray-ico {
   color: #ff7a73;
 }
 
+:root[data-light-ui="true"] .ui-tray-card,
 :root[data-light-ui="true"] .tray-menu-card {
   background-color: #f6f7fa;
   border-color: #c5cbd7;
@@ -7310,12 +7473,14 @@ html.tray-menu-page body {
     0 10px 26px rgba(18, 22, 30, 0.22);
 }
 
+:root[data-light-ui="true"] .ui-tray-item.is-danger:hover,
 :root[data-light-ui="true"] .tray-menu-item.is-danger:hover {
   background: rgba(220, 60, 60, 0.11);
   border-color: rgba(220, 60, 60, 0.3);
   color: #c62828;
 }
 
+:root[data-light-ui="true"] .ui-tray-item.is-danger:hover .ui-tray-ico,
 :root[data-light-ui="true"] .tray-menu-item.is-danger:hover .tray-ico {
   color: #c62828;
 }
@@ -7399,6 +7564,7 @@ html.tray-menu-page body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
+:root[data-theme="liquidglass"] .ui-tray-card,
 :root[data-theme="liquidglass"] .tray-menu-card,
 :root[data-theme="liquidglass"] .custom-select-menu,
 :root[data-theme="liquidglass"] .modal-card {
@@ -8004,6 +8170,7 @@ html.tray-menu-page body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96);
 }
 
+:root[data-theme="liquidglass"][data-glass-scheme="light"] .ui-tray-card,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .tray-menu-card,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .custom-select-menu,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .modal-card {
@@ -9194,19 +9361,19 @@ html.tray-menu-page body {
     0 2px 5px rgba(18, 28, 48, 0.06);
 }
 
-:root:not([data-theme="liquidglass"]) .mixer-pair,
-:root:not([data-theme="liquidglass"]) .channel-inspector,
-:root:not([data-theme="liquidglass"]) .master-dock,
-:root:not([data-theme="liquidglass"]) .preamp-card,
-:root:not([data-theme="liquidglass"]) .dsp-panel,
-:root:not([data-theme="liquidglass"]) .roomtune-stage,
-:root:not([data-theme="liquidglass"]) .monitoring-meters-card,
-:root:not([data-theme="liquidglass"]) .routing-card,
-:root:not([data-theme="liquidglass"]) .settings-theme-card,
-:root:not([data-theme="liquidglass"]) .setting-pill-card,
-:root:not([data-theme="liquidglass"]) .settings-col,
-:root:not([data-theme="liquidglass"]) .modal-card {
-  border-color: rgba(255, 255, 255, 0.065) !important;
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .mixer-pair,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .channel-inspector,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .master-dock,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .preamp-card,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .dsp-panel,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .roomtune-stage,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .monitoring-meters-card,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .routing-card,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .settings-theme-card,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .setting-pill-card,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .settings-col,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .modal-card {
+  border-color: transparent !important;
   box-shadow: var(--double-ring) !important;
   background-repeat: no-repeat !important;
   background-clip: padding-box !important;
@@ -9225,20 +9392,23 @@ html.tray-menu-page body {
 :root:not([data-theme="liquidglass"])[data-light-ui="true"] .settings-col,
 :root:not([data-theme="liquidglass"])[data-light-ui="true"] .modal-card {
   border-color: rgba(25, 35, 55, 0.1) !important;
+  box-shadow: var(--double-ring) !important;
+  background-repeat: no-repeat !important;
+  background-clip: padding-box !important;
 }
 
-:root:not([data-theme="liquidglass"]) .mixer-pair::after,
-:root:not([data-theme="liquidglass"]) .channel-inspector::after,
-:root:not([data-theme="liquidglass"]) .master-dock::after,
-:root:not([data-theme="liquidglass"]) .preamp-card::after,
-:root:not([data-theme="liquidglass"]) .dsp-panel::after,
-:root:not([data-theme="liquidglass"]) .roomtune-stage::after,
-:root:not([data-theme="liquidglass"]) .monitoring-meters-card::after,
-:root:not([data-theme="liquidglass"]) .routing-card::after,
-:root:not([data-theme="liquidglass"]) .settings-theme-card::after,
-:root:not([data-theme="liquidglass"]) .setting-pill-card::after,
-:root:not([data-theme="liquidglass"]) .settings-col::after,
-:root:not([data-theme="liquidglass"]) .modal-card::after {
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .mixer-pair::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .channel-inspector::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .master-dock::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .preamp-card::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .dsp-panel::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .roomtune-stage::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .monitoring-meters-card::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .routing-card::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .settings-theme-card::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .setting-pill-card::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .settings-col::after,
+:root:not([data-theme="liquidglass"])[data-light-ui="true"] .modal-card::after {
   opacity: 0 !important;
 }
 
@@ -9253,16 +9423,30 @@ html.tray-menu-page body {
 
 /* Industrial uppercase labels stay uppercase on every non-Apple theme */
 .top-nav-tabs .nav-item,
+.view-title,
+.dock-title,
 .set-row-title {
   text-transform: uppercase;
 }
 
-/* 1. Title Case navigation & Settings row titles with natural SF Pro tracking */
+/* 1. Title Case navigation, view/card headers & Settings row titles with natural SF Pro tracking */
 :root[data-theme="liquidglass"] .top-nav-tabs .nav-item {
   text-transform: none;
   font-size: 12px;
   font-weight: 500;
   letter-spacing: -0.05px;
+}
+
+:root[data-theme="liquidglass"] .view-title {
+  text-transform: none;
+  letter-spacing: -0.15px;
+  font-weight: 600;
+}
+
+:root[data-theme="liquidglass"] .dock-title {
+  text-transform: none;
+  letter-spacing: -0.05px;
+  font-weight: 600;
 }
 
 :root[data-theme="liquidglass"] .top-nav-tabs .nav-item.active {
@@ -9302,7 +9486,8 @@ html.tray-menu-page body {
 :root[data-theme="liquidglass"] .seg-btn,
 :root[data-theme="liquidglass"] .rm-dot,
 :root[data-theme="liquidglass"] .switch-toggle,
-:root[data-theme="liquidglass"] .tray-menu-item {
+:root[data-theme="liquidglass"] .tray-menu-item,
+:root[data-theme="liquidglass"] .ui-tray-item {
   cursor: default;
 }
 
@@ -9314,7 +9499,8 @@ html.tray-menu-page body {
 :root[data-theme="liquidglass"] .tone-btn:active,
 :root[data-theme="liquidglass"] .orbit-btn:active,
 :root[data-theme="liquidglass"] .seg-btn:active,
-:root[data-theme="liquidglass"] .tray-menu-item:active {
+:root[data-theme="liquidglass"] .tray-menu-item:active,
+:root[data-theme="liquidglass"] .ui-tray-item:active {
   transform: none;
   filter: brightness(1.2);
 }
@@ -9326,16 +9512,23 @@ html.tray-menu-page body {
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .tone-btn:active,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .orbit-btn:active,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .seg-btn:active,
-:root[data-theme="liquidglass"][data-glass-scheme="light"] .tray-menu-item:active {
+:root[data-theme="liquidglass"][data-glass-scheme="light"] .tray-menu-item:active,
+:root[data-theme="liquidglass"][data-glass-scheme="light"] .ui-tray-item:active {
   filter: brightness(0.9);
 }
 
 /* 5. macOS accent focus ring for keyboard navigation */
 :root[data-theme="liquidglass"] button:focus-visible,
-:root[data-theme="liquidglass"] input:focus-visible,
+:root[data-theme="liquidglass"] input:is([type="checkbox"], [type="radio"]):focus-visible,
 :root[data-theme="liquidglass"] .dock-select:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--mac-accent, #0a84ff) 50%, transparent);
   outline-offset: 0;
+}
+
+:root[data-theme="liquidglass"] .preset-name-input:focus {
+  border-color: var(--mac-accent, #0a84ff);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--mac-accent, #0a84ff) 32%, transparent);
+  outline: none;
 }
 
 :root[data-theme="liquidglass"] button:focus:not(:focus-visible) {
@@ -9450,6 +9643,7 @@ html.tray-menu-page body {
   box-shadow: none;
 }
 
+:root[data-theme="liquidglass"] .ui-tray-card,
 :root[data-theme="liquidglass"] .tray-menu-card,
 :root[data-theme="liquidglass"] .custom-select-menu,
 :root[data-theme="liquidglass"] .modal-card {
@@ -9510,6 +9704,7 @@ html.tray-menu-page body {
   box-shadow: none;
 }
 
+:root[data-theme="liquidglass"][data-glass-scheme="light"] .ui-tray-card,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .tray-menu-card,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .custom-select-menu,
 :root[data-theme="liquidglass"][data-glass-scheme="light"] .modal-card {
@@ -9904,9 +10099,19 @@ button.brand-model > * {
     opacity 140ms ease;
 }
 
+.top-nav-tabs > .ui-seg-pill {
+  border-radius: 7px;
+}
+
 [data-has-pill="true"] > .nav-item.active,
+[data-has-pill="true"] > .nav-item[aria-pressed="true"],
+[data-has-pill="true"] > .nav-item[aria-selected="true"],
 [data-has-pill="true"] > .bus-tab.active,
-[data-has-pill="true"] > .seg-btn.active {
+[data-has-pill="true"] > .bus-tab[aria-pressed="true"],
+[data-has-pill="true"] > .bus-tab[aria-selected="true"],
+[data-has-pill="true"] > .seg-btn.active,
+[data-has-pill="true"] > .seg-btn[aria-pressed="true"],
+[data-has-pill="true"] > .seg-btn[aria-selected="true"] {
   background: transparent !important;
   box-shadow: none !important;
 }
@@ -10181,10 +10386,17 @@ button.brand-model > * {
 
 /* --- Cursor-Tracking Hover Spotlight + Universal Click Confirmation Flash (Studio Themes Only) --- */
 :root:not([data-theme="liquidglass"]) .action-btn,
+:root:not([data-theme="liquidglass"]) .ui-btn--row,
+:root:not([data-theme="liquidglass"]) .hw-mem-btn,
 :root:not([data-theme="liquidglass"]) .mini-pill-btn,
 :root:not([data-theme="liquidglass"]) .mon-btn,
 :root:not([data-theme="liquidglass"]) .ms-btn,
 :root:not([data-theme="liquidglass"]) .link-pill,
+:root:not([data-theme="liquidglass"]) .pan-link-pill,
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn,
+:root:not([data-theme="liquidglass"]) .dsp-del-btn,
+:root:not([data-theme="liquidglass"]) .eq-flat-btn,
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr,
 :root:not([data-theme="liquidglass"]) .tone-btn,
 :root:not([data-theme="liquidglass"]) .orbit-btn,
 :root:not([data-theme="liquidglass"]) .icon-btn,
@@ -10205,19 +10417,28 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]) .theme-opt-tile,
 :root:not([data-theme="liquidglass"]) .custom-select-opt,
 :root:not([data-theme="liquidglass"]) .tray-menu-item,
+:root:not([data-theme="liquidglass"]) .ui-tray-item,
 :root:not([data-theme="liquidglass"]) .hw-btn,
 :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head,
 :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]),
 :root:not([data-theme="liquidglass"]) .am-peak-pill {
   position: relative;
   overflow: hidden;
+  isolation: isolate;
 }
 
 :root:not([data-theme="liquidglass"]) .action-btn::before,
+:root:not([data-theme="liquidglass"]) .ui-btn--row::before,
+:root:not([data-theme="liquidglass"]) .hw-mem-btn::before,
 :root:not([data-theme="liquidglass"]) .mini-pill-btn::before,
 :root:not([data-theme="liquidglass"]) .mon-btn::before,
 :root:not([data-theme="liquidglass"]) .ms-btn::before,
 :root:not([data-theme="liquidglass"]) .link-pill::before,
+:root:not([data-theme="liquidglass"]) .pan-link-pill::before,
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn::before,
+:root:not([data-theme="liquidglass"]) .dsp-del-btn::before,
+:root:not([data-theme="liquidglass"]) .eq-flat-btn::before,
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr::before,
 :root:not([data-theme="liquidglass"]) .tone-btn::before,
 :root:not([data-theme="liquidglass"]) .orbit-btn::before,
 :root:not([data-theme="liquidglass"]) .icon-btn::before,
@@ -10238,6 +10459,7 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]) .theme-opt-tile::before,
 :root:not([data-theme="liquidglass"]) .custom-select-opt::before,
 :root:not([data-theme="liquidglass"]) .tray-menu-item::before,
+:root:not([data-theme="liquidglass"]) .ui-tray-item::before,
 :root:not([data-theme="liquidglass"]) .hw-btn::before,
 :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head::before,
 :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch])::before,
@@ -10278,10 +10500,17 @@ button.brand-model > * {
 }
 
 :root:not([data-theme="liquidglass"]) .action-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .ui-btn--row:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .hw-mem-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .mini-pill-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .mon-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .ms-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .link-pill:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .pan-link-pill:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .dsp-del-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .eq-flat-btn:hover:not(:disabled)::before,
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .tone-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .orbit-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .icon-btn:hover:not(:disabled)::before,
@@ -10302,6 +10531,7 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]) .theme-opt-tile:hover::before,
 :root:not([data-theme="liquidglass"]) .custom-select-opt:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .tray-menu-item:hover::before,
+:root:not([data-theme="liquidglass"]) .ui-tray-item:hover::before,
 :root:not([data-theme="liquidglass"]) .hw-btn:hover:not(:disabled)::before,
 :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head:hover::before,
 :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]):hover::before,
@@ -10322,13 +10552,13 @@ button.brand-model > * {
   );
 }
 
-/* Soft hover shadow lift & physical micro-depress */
-:root:not([data-theme="liquidglass"]) .action-btn:hover:not(:disabled),
-:root:not([data-theme="liquidglass"]) .mini-pill-btn:hover:not(:disabled),
-:root:not([data-theme="liquidglass"]) .mon-btn:hover:not(:disabled),
-:root:not([data-theme="liquidglass"]) .ms-btn:hover:not(:disabled),
-:root:not([data-theme="liquidglass"]) .tone-btn:hover:not(:disabled),
-:root:not([data-theme="liquidglass"]) .orbit-btn:hover:not(:disabled),
+/* Soft hover shadow lift & physical micro-depress (excludes active/solid/flash states so they never turn grey) */
+:root:not([data-theme="liquidglass"]) .action-btn:hover:not(:disabled):not(.active):not(.accent-btn):not(.danger-btn):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger),
+:root:not([data-theme="liquidglass"]) .mini-pill-btn:hover:not(:disabled):not(.active):not(.is-confirmed):not(.is-error):not(.is-flash-ok):not(.is-flash-warn):not(.is-flash-danger),
+:root:not([data-theme="liquidglass"]) .mon-btn:hover:not(:disabled):not(.active),
+:root:not([data-theme="liquidglass"]) .ms-btn:hover:not(:disabled):not(.active),
+:root:not([data-theme="liquidglass"]) .tone-btn:hover:not(:disabled):not(.active),
+:root:not([data-theme="liquidglass"]) .orbit-btn:hover:not(:disabled):not(.active),
 :root:not([data-theme="liquidglass"]) .dock-select:hover:not(:disabled),
 :root:not([data-theme="liquidglass"]) .lb-src-btn:hover:not(.active),
 :root:not([data-theme="liquidglass"]) .preamp-eq-band-tile:hover:not(.active),
@@ -10336,17 +10566,116 @@ button.brand-model > * {
   box-shadow: var(--btn-hover-glow);
 }
 
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .lb-src-btn.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .preamp-eq-band-tile.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .rt-profile-card.active:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .is-flash-ok:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .is-flash-warn:hover:not(:disabled),
+:root:not([data-theme="liquidglass"]) .is-flash-danger:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+/* Sustained Design System v2 confirmation flash states (flashButton / runButtonAction / wireUpdateCheckButton) */
+:root:not([data-theme="liquidglass"]) .is-flash-ok {
+  --flash-tone: var(--accent-ok);
+  background: color-mix(in srgb, var(--accent-ok) 18%, var(--bg-panel));
+  border-color: var(--accent-ok);
+  color: var(--accent-ok);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent-ok) 28%, transparent);
+}
+
+:root:not([data-theme="liquidglass"]) .is-flash-warn {
+  --flash-tone: #f5b83d;
+  background: color-mix(in srgb, #f5b83d 18%, var(--bg-panel));
+  border-color: #f5b83d;
+  color: #f5b83d;
+  box-shadow: 0 0 14px rgba(245, 184, 61, 0.26);
+}
+
+:root:not([data-theme="liquidglass"]) .is-flash-danger {
+  --flash-tone: var(--accent-danger);
+  background: color-mix(in srgb, var(--accent-danger) 18%, var(--bg-panel));
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent-danger) 28%, transparent);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .is-flash-ok {
+  --flash-tone: #16a34a;
+  background: #dcfce7;
+  border-color: #16a34a;
+  color: #15803d;
+  box-shadow: 0 0 10px rgba(22, 163, 74, 0.22);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .is-flash-warn {
+  --flash-tone: #d97706;
+  background: #fef3c7;
+  border-color: #d97706;
+  color: #b45309;
+  box-shadow: 0 0 10px rgba(217, 119, 6, 0.22);
+}
+
+:root[data-light-ui="true"]:not([data-theme="liquidglass"]) .is-flash-danger {
+  --flash-tone: #e11d48;
+  background: #ffe4e6;
+  border-color: #e11d48;
+  color: #be123c;
+  box-shadow: 0 0 10px rgba(225, 29, 72, 0.22);
+}
+
+:root[data-theme="mono"] .is-flash-ok,
+:root[data-theme="mono"] .is-flash-warn,
+:root[data-theme="mono"] .is-flash-danger {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #0b0b0d;
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.28);
+}
+
+:root[data-theme="liquidglass"] .is-flash-ok {
+  background: var(--accent-ok, #30d158);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+:root[data-theme="liquidglass"] .is-flash-warn {
+  background: var(--accent-warn, #ff9f0a);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+:root[data-theme="liquidglass"] .is-flash-danger {
+  background: var(--accent-danger, #ff453a);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: none;
+}
+
 :root:not([data-theme="liquidglass"]) .action-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .ui-btn--row:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .mini-pill-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .mon-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .ms-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .link-pill:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .pan-link-pill:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .dsp-del-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .eq-flat-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .tone-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .orbit-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .icon-btn:active:not(:disabled),
+:root:not([data-theme="liquidglass"]) .telemetry-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .scene-slot-btn:active:not(:disabled),
 :root:not([data-theme="liquidglass"]) .scene-save-btn:active:not(:disabled) {
   transform: translateY(0.5px) scale(0.975);
+}
+
+:root:not([data-theme="liquidglass"]) .rt-spk-node:active {
+  transform: translate(-50%, -50%) scale(0.95);
 }
 
 :root:not([data-theme="liquidglass"]) .lb-src-btn:active:not(:disabled),
@@ -10407,6 +10736,7 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .orbit-btn.orbit-smooth,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .solo-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .solo-pill,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .hw-btn.is-amber,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .scene-save-btn.armed {
   --flash-tone: #f5b83d;
 }
@@ -10414,6 +10744,7 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .orbit-btn.orbit-vintage,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .tone-btn.tone-glow,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .tone-btn.tone-hmx,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .hw-btn.is-purple,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mini-pill-btn.ab-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .rt-profile-card {
   --flash-tone: #b18aff;
@@ -10426,6 +10757,8 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .danger-active,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .danger-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .mute-btn,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .hw-btn.is-red,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .hw-btn.is-mute,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .close-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .close-quit-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .dsp-del-btn {
@@ -10433,6 +10766,7 @@ button.brand-model > * {
 }
 
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .green-active,
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .hw-btn.is-green,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .lb-src-btn,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .rm-dot,
 :root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .switch-toggle.on,
@@ -10511,10 +10845,17 @@ button.brand-model > * {
 }
 
 :root:not([data-theme="liquidglass"]) .action-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .ui-btn--row.is-clicked,
+:root:not([data-theme="liquidglass"]) .hw-mem-btn.is-clicked:not(.is-pulsing),
 :root:not([data-theme="liquidglass"]) .mini-pill-btn.is-clicked:not(.is-pulsing),
 :root:not([data-theme="liquidglass"]) .mon-btn.is-clicked,
 :root:not([data-theme="liquidglass"]) .ms-btn.is-clicked,
 :root:not([data-theme="liquidglass"]) .link-pill.is-clicked,
+:root:not([data-theme="liquidglass"]) .pan-link-pill.is-clicked,
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .dsp-del-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .eq-flat-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr.is-clicked,
 :root:not([data-theme="liquidglass"]) .tone-btn.is-clicked,
 :root:not([data-theme="liquidglass"]) .orbit-btn.is-clicked,
 :root:not([data-theme="liquidglass"]) .icon-btn.is-clicked,
@@ -10530,20 +10871,31 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]) .preamp-eq-band-tile.is-clicked,
 :root:not([data-theme="liquidglass"]) .eq-band-pill.is-clicked,
 :root:not([data-theme="liquidglass"]) .theme-opt-tile.is-clicked,
-:root:not([data-theme="liquidglass"]) .switch-toggle.is-clicked,
 :root:not([data-theme="liquidglass"]) .hw-btn.is-clicked,
+:root:not([data-theme="liquidglass"]) .rt-spk-node.is-clicked .rt-spk-orb,
 :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-clicked,
 :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]).is-clicked,
 :root:not([data-theme="liquidglass"]) .am-peak-pill.is-clicked {
   animation: studio-btn-flash 340ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+:root:not([data-theme="liquidglass"]):not([data-theme="mono"]) .rt-spk-node.is-clicked .rt-spk-orb {
+  --flash-tone: #b18aff;
+}
+
 /* Cursor-origin radial color wash (excludes .scene-slot-btn & .switch-toggle whose ::after is a pip/thumb) */
 :root:not([data-theme="liquidglass"]) .action-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .ui-btn--row.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .hw-mem-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .mini-pill-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .mon-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .ms-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .link-pill.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .pan-link-pill.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .dsp-preset-action-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .dsp-del-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .eq-flat-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .insp-rev-pwr.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .tone-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .orbit-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .icon-btn.is-clicked::after,
@@ -10563,6 +10915,7 @@ button.brand-model > * {
 :root:not([data-theme="liquidglass"]) .theme-opt-tile.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .custom-select-opt.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .tray-menu-item.is-clicked::after,
+:root:not([data-theme="liquidglass"]) .ui-tray-item.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .hw-btn.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .mixer-pair:not(.is-stereo) .clickable-head.is-clicked::after,
 :root:not([data-theme="liquidglass"]) .mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch]).is-clicked::after,
@@ -10574,11 +10927,25 @@ button.brand-model > * {
   pointer-events: none;
   background: radial-gradient(
     circle at var(--mx, 50%) var(--my, 50%),
-    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 38%, transparent) 0%,
-    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 14%, transparent) 58%,
+    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 22%, transparent) 0%,
+    color-mix(in srgb, var(--flash-tone, var(--btn-flash-color)) 8%, transparent) 58%,
     transparent 100%
   );
   animation: studio-btn-wash 340ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Dark-ink click wash on solid-white active/accent pills so dark button text stays razor sharp */
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.active.is-clicked::after,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .action-btn.accent-btn.is-clicked::after,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .nav-item.active.is-clicked::after,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .bus-tab.active.is-clicked::after,
+:root:not([data-theme="liquidglass"]):not([data-light-ui="true"]) .seg-btn.active.is-clicked::after {
+  background: radial-gradient(
+    circle at var(--mx, 50%) var(--my, 50%),
+    rgba(0, 0, 0, 0.14) 0%,
+    rgba(0, 0, 0, 0.05) 58%,
+    transparent 100%
+  );
 }
 
 /* Routing matrix dots: hover halo + active press + combined spring pop & flash */
@@ -10632,8 +10999,41 @@ button.brand-model > * {
 }
 
 :root:not([data-theme="liquidglass"]) .preset-name-input:focus {
-  border-color: var(--slider-accent);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--slider-accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--slider-accent) 68%, var(--border-strong));
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.38),
+    0 0 0 1px color-mix(in srgb, var(--slider-accent) 18%, transparent);
+  outline: none;
+}
+
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-left: 6px;
+  cursor: pointer;
+  background-color: var(--text-muted);
+  opacity: 0.78;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 2.5l7 7M9.5 2.5l-7 7' fill='none' stroke='%23000' stroke-width='1.55' stroke-linecap='round'/%3E%3C/svg%3E") center / 11px 11px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 2.5l7 7M9.5 2.5l-7 7' fill='none' stroke='%23000' stroke-width='1.55' stroke-linecap='round'/%3E%3C/svg%3E") center / 11px 11px no-repeat;
+  transition: background-color 120ms ease, opacity 120ms ease, transform 100ms ease;
+}
+
+input[type="search"]::-webkit-search-cancel-button:hover {
+  background-color: var(--text-primary);
+  opacity: 1;
+}
+
+input[type="search"]::-webkit-search-cancel-button:active {
+  transform: scale(0.9);
 }
 
 :root:not([data-theme="liquidglass"]) .settings-card-row,
@@ -10649,7 +11049,7 @@ button.brand-model > * {
 }
 
 :root:not([data-theme="liquidglass"]) button:focus-visible,
-:root:not([data-theme="liquidglass"]) input:not([type="range"]):focus-visible,
+:root:not([data-theme="liquidglass"]) input:is([type="checkbox"], [type="radio"]):focus-visible,
 :root:not([data-theme="liquidglass"]) .dock-select:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--slider-accent) 65%, transparent);
   outline-offset: 1px;

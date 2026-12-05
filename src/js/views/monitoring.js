@@ -221,10 +221,15 @@ export function createMonitoringView(container, store) {
     return 0;
   }
 
+  const fmtSignedOneDec = (val) => {
+    const clean = Math.abs(val) < 0.05 ? 0 : val;
+    return `${clean >= 0 ? "+" : ""}${clean.toFixed(1)}`;
+  };
+
   container.innerHTML = `
     <div class="view-header">
       <div>
-        <h2 class="view-title">MONITORING</h2>
+        <h2 class="view-title">Monitoring</h2>
         <p class="view-subtitle">3D Spatial RoomTune™ Soundstage &amp; Output Metering</p>
       </div>
     </div>
@@ -236,7 +241,7 @@ export function createMonitoringView(container, store) {
       <!-- Right: Clean Full-Height Output Meters Card -->
       <div class="monitoring-meters-card">
         <div class="mon-meters-head">
-          <span class="dock-title">OUTPUT METERS</span>
+          <span class="dock-title">Output Meters</span>
           <button class="mini-pill-btn" id="btnResetMonPeaks" title="Clear Peak Hold &amp; Latched Clips">RESET</button>
         </div>
         <div class="mon-meters-row">
@@ -367,7 +372,7 @@ export function createMonitoringView(container, store) {
           </div>
         </div>
         <div class="rt-toggles">
-          <div class="seg-group" id="rtViewModeSeg">
+          <div class="seg-group" id="rtViewModeSeg" data-pill-key="rt-view-mode">
             <button type="button" class="seg-btn ${roomViewMode === "stage" ? "active" : ""}" data-rt-mode="stage">STAGE</button>
             <button type="button" class="seg-btn ${roomViewMode === "eq" ? "active" : ""}" data-rt-mode="eq">ROOM EQ</button>
           </div>
@@ -604,7 +609,13 @@ export function createMonitoringView(container, store) {
     speakerNodeEls = nodeButtons;
 
     const syncTop = () => {
-      profBadge.textContent = store.getOptionLabel(curProfPath, "Main").toUpperCase();
+      const spkPath = store.paths.speakerSel;
+      const profLabel = spkPath
+        ? store.getVal(spkPath, 0) === 1
+          ? "ALT"
+          : "MAIN"
+        : store.getOptionLabel(curProfPath, "Main").toUpperCase();
+      profBadge.textContent = profLabel;
       const globalOn = !store.getVal(bypsPath, 1);
       const mainOn = !store.getVal(mainBypsPath, 1);
       const altOn = !store.getVal(altBypsPath, 1);
@@ -615,19 +626,32 @@ export function createMonitoringView(container, store) {
 
       const tv = Number(store.getVal(profTrimPath, 0));
       trimSlider.value = String(tv);
-      trimVal.textContent = `${tv >= 0 ? "+" : ""}${tv.toFixed(1)} dB`;
+      trimVal.textContent = `${fmtSignedOneDec(tv)} dB`;
     };
 
-    btnGlobal.addEventListener("click", () => store.toggleParam(bypsPath));
-    btnMain.addEventListener("click", () => store.toggleParam(mainBypsPath));
-    btnAlt.addEventListener("click", () => store.toggleParam(altBypsPath));
+    const toggleRtBypass = (targetPath) => {
+      if (!targetPath) return;
+      const next = store.getVal(targetPath, 1) ? 0 : 1;
+      store.setParam(targetPath, next);
+      // In Direct USB mode, RoomTune bypass is a single hardware bit shared across Global/Main/Alt
+      if (store.getActiveDeviceEntry()?.engine !== "adm") {
+        [bypsPath, mainBypsPath, altBypsPath].forEach((bp) => {
+          if (bp && bp !== targetPath) store.setParam(bp, next);
+        });
+      }
+    };
+
+    btnGlobal.addEventListener("click", () => toggleRtBypass(bypsPath));
+    btnMain.addEventListener("click", () => toggleRtBypass(mainBypsPath));
+    btnAlt.addEventListener("click", () => toggleRtBypass(altBypsPath));
     trimSlider.addEventListener("input", () => {
       const v = Number(trimSlider.value);
-      trimVal.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)} dB`;
+      trimVal.textContent = `${fmtSignedOneDec(v)} dB`;
       store.setParam(profTrimPath, v);
     });
 
     bind(curProfPath, syncTop);
+    if (store.paths.speakerSel) bind(store.paths.speakerSel, syncTop);
     bind(bypsPath, syncTop);
     bind(mainBypsPath, syncTop);
     bind(altBypsPath, syncTop);
@@ -716,7 +740,7 @@ export function createMonitoringView(container, store) {
         btnS.classList.toggle("active", Boolean(store.getVal(s.soloP, 0)));
         const t = Number(store.getVal(s.trimP, 0));
         slTrim.value = String(t);
-        vTrim.textContent = `${t >= 0 ? "+" : ""}${t.toFixed(1)} dB`;
+        vTrim.textContent = `${fmtSignedOneDec(t)} dB`;
 
         const dlyOn = Boolean(store.getVal(s.dlyOnP, 0));
         btnDly.classList.toggle("active", dlyOn);
@@ -732,7 +756,7 @@ export function createMonitoringView(container, store) {
       btnDly.addEventListener("click", () => store.toggleParam(s.dlyOnP));
       slTrim.addEventListener("input", () => {
         const v = Number(slTrim.value);
-        vTrim.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)} dB`;
+        vTrim.textContent = `${fmtSignedOneDec(v)} dB`;
         store.setParam(s.trimP, v);
       });
       slDly.addEventListener("input", () => {
@@ -1037,7 +1061,7 @@ export function createMonitoringView(container, store) {
       const sel = bandsState[selectedEqBandIdx] || bandsState[0];
       if (rtEqReadout && sel) {
         const fTxt = sel.f >= 1000 ? `${(sel.f / 1000).toFixed(2)} kHz` : `${Math.round(sel.f)} Hz`;
-        rtEqReadout.textContent = `${sel.meta.label} · ${fTxt} · ${sel.g >= 0 ? "+" : ""}${sel.g.toFixed(1)} dB · Q${sel.q.toFixed(1)}`;
+        rtEqReadout.textContent = `${sel.meta.label} · ${fTxt} · ${fmtSignedOneDec(sel.g)} dB · Q${sel.q.toFixed(1)}`;
       }
 
       if (rtEqBandBar) {
@@ -1045,7 +1069,7 @@ export function createMonitoringView(container, store) {
           .map(
             (b) =>
               `<button type="button" class="eq-band-pill ${b.idx === selectedEqBandIdx ? "active" : ""}" style="--band-col:${b.meta.color};" data-rt-band="${b.idx}">
-                ${b.meta.label} ${b.t === 11 ? "OFF" : `${b.g >= 0 ? "+" : ""}${b.g.toFixed(1)}dB`}
+                ${b.meta.label} ${b.t === 11 ? "OFF" : `${fmtSignedOneDec(b.g)}dB`}
               </button>`
           )
           .join("");
@@ -1091,7 +1115,7 @@ export function createMonitoringView(container, store) {
           <div class="rt-insp-ctrl">
             <span class="micro-label">GAIN</span>
             <input type="range" class="mini-slider" id="rtBandGain" min="-12" max="12" step="0.1" value="${sel.g}" />
-            <span class="comp-val" id="rtBandGainV">${sel.g >= 0 ? "+" : ""}${sel.g.toFixed(1)} dB</span>
+            <span class="comp-val" id="rtBandGainV">${fmtSignedOneDec(sel.g)} dB</span>
           </div>
           <div class="rt-insp-ctrl">
             <span class="micro-label">Q</span>
@@ -1135,7 +1159,7 @@ export function createMonitoringView(container, store) {
           const db = Number(slG.value);
           ensureBandEnabled();
           setEqBandField(sel.idx, "gP", db);
-          if (valG) valG.textContent = `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+          if (valG) valG.textContent = `${fmtSignedOneDec(db)} dB`;
           drawRtEqGraphOnly();
         });
         slQ?.addEventListener("input", () => {
@@ -1202,7 +1226,13 @@ export function createMonitoringView(container, store) {
     if (roomViewMode === "eq") renderRoomEq();
   }
 
+  let lastMonDevId = null;
   store.onSnapshot(() => {
+    const devId = store.getDeviceId();
+    if (devId !== lastMonDevId) {
+      lastMonDevId = devId;
+      selectedProfileId = "";
+    }
     mainMeter?.reset?.();
     hp1Meter?.reset?.();
     rebuildRoomTune();

@@ -59,19 +59,27 @@ pub struct DirectUsbSettings {
     pub vol_recall: i32,
     pub talkback_src: i32,
     pub show_preamp_trim: i32,
+    pub fp_mtr_src: Option<i32>,
     pub dim_atten: f64,
     pub ref_vol: f64,
     pub opt_mode: i32,
     pub main_src: i32,
     pub lb_virt_out: i32,
+    pub bus_vols: BTreeMap<u8, f64>,
     pub mixer_links: BTreeMap<String, i32>,
     pub mixer_mutes: BTreeMap<String, i32>,
     pub mixer_vols: BTreeMap<String, f64>,
     pub mixer_pans: BTreeMap<String, i32>,
     pub out_router_links: BTreeMap<usize, i32>,
+    pub input_stereo_links: BTreeMap<u8, i32>,
     pub eq_bypass: BTreeMap<u8, i32>,
     pub input_polarity: BTreeMap<u8, i32>,
     pub comp_blend: BTreeMap<u8, f64>,
+    pub reverb_decay: Option<f64>,
+    pub reverb_damping: Option<f64>,
+    pub reverb_blend: Option<f64>,
+    pub prev_main_vol_before_ref: Option<f64>,
+    pub pre_bypass_dsp: BTreeMap<String, i32>,
 }
 
 impl Default for DirectUsbSettings {
@@ -86,19 +94,27 @@ impl Default for DirectUsbSettings {
             vol_recall: 1,       // ON (restore calibrated monitor volume)
             talkback_src: -1,    // None (safe default until user assigns mic)
             show_preamp_trim: 0, // OFF (clean preamp layout)
+            fp_mtr_src: None,
             dim_atten: -15.0,    // -15 dB broadcast/mastering standard dim
             ref_vol: -18.0,      // -18 dB calibrated studio reference level
             opt_mode: 0,         // ADAT (8-ch optical expansion default)
             main_src: 0,         // Main Mix
             lb_virt_out: 0,
+            bus_vols: BTreeMap::new(),
             mixer_links: BTreeMap::new(),
             mixer_mutes: BTreeMap::new(),
             mixer_vols: BTreeMap::new(),
             mixer_pans: BTreeMap::new(),
             out_router_links: BTreeMap::new(),
+            input_stereo_links: BTreeMap::new(),
             eq_bypass: BTreeMap::new(),
             input_polarity: BTreeMap::new(),
             comp_blend: BTreeMap::new(),
+            reverb_decay: None,
+            reverb_damping: None,
+            reverb_blend: None,
+            prev_main_vol_before_ref: None,
+            pre_bypass_dsp: BTreeMap::new(),
         }
     }
 }
@@ -272,10 +288,18 @@ pub enum HwBinding {
     Hp1Vol,
     Hp1Mute,
     Hp1Src,
+    MainSrc,
+    OutRouterLink {
+        even_ch: u8,
+        even_src_path: Vec<usize>,
+    },
     OutputSrc { ch: u8 },
     OutputVol { ch: u8 },
     OutputMute { ch: u8 },
-    LoopbackSrc,
+    LoopbackRoute {
+        src_path: Vec<usize>,
+        virt_path: Vec<usize>,
+    },
     InputGain { ch: u8 },
     InputTrim { ch: u8 },
     InputBool { ch: u8, cs: u8 },
@@ -289,7 +313,7 @@ pub enum HwBinding {
     CompParam { ch: u8, cs: u8 },
     CompBypassOrBlend { ch: u8 },
     DspOrder { ch: u8 },
-    MixerChannel { bus: u8, src: u8 },
+    MixerChannel { bus: u8, src: u8, is_solo: bool },
     BusMasterVol { bus: u8 },
     ReverbParam { cs: u8, scale: f64 },
     SmartGainTrigger,
@@ -299,6 +323,13 @@ pub enum HwBinding {
     RoomSpkTrim { ch: u8 },
     RoomSpkDelay { ch: u8 },
     RoomSpkDelayOn { ch: u8, dly_path: Vec<usize> },
+    RoomSpkMuteSolo {
+        l_mute: Vec<usize>,
+        l_solo: Vec<usize>,
+        r_mute: Vec<usize>,
+        r_solo: Vec<usize>,
+        spk_sel_path: Vec<usize>,
+    },
     RoomEqBand {
         ch: u8,
         cs: u8,
@@ -341,13 +372,16 @@ pub struct DirectContext {
     pub fn_watch: Option<HwRegKey>,
     /// Exact 4-byte binding expected in `ENT_MONITOR cs=0x0D` (auto-rearmed if late USB boot resets it)
     pub expected_fn_bytes: [u8; 4],
-    /// Saved sample rate to re-assert for a few seconds after connect, so the OS audio stack
-    /// (Windows / CoreAudio) re-enumerating the device can't silently override the user's choice
-    pub sr_guard: Option<(u32, std::time::Instant)>,
-    /// Per-bus, per-src live channel state `(vol, pan, mute)`
+    /// Per-bus master `Vol` paths `(0..4)`
+    pub bus_vol_paths: HashMap<u8, Vec<usize>>,
+    /// Per-bus, per-src live channel state `(vol, pan, mute, solo)`
     pub mixer_ch_paths: HashMap<(u8, u8), MixerChPaths>,
-    /// Per-input-channel DSP paths for recomputing SVF filters cleanly
+    /// Per-input-channel DSP paths for recomputing SVF filters and compressor/order cleanly
     pub input_dsp_paths: HashMap<u8, InputDspPaths>,
+    /// Reverb parameter paths `(Decay, Damping, Blend)` on Bus 3
+    pub reverb_paths: Option<(Vec<usize>, Vec<usize>, Vec<usize>)>,
+    /// One representative path per RoomTune EQ band `(ch, cs)`
+    pub room_eq_paths: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +389,7 @@ pub struct MixerChPaths {
     pub vol: Vec<usize>,
     pub pan: Vec<usize>,
     pub mute: Vec<usize>,
+    pub solo: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,9 +399,12 @@ pub struct InputDspPaths {
     pub polarity: Option<Vec<usize>>,
     pub apf_type: Option<Vec<usize>>,
     pub apf_phase: Option<Vec<usize>>,
+    pub rec_src: Vec<usize>,
+    pub dsp_order: Vec<usize>,
     pub eq_byps: Vec<usize>,
     pub eq_bands: [(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>); 4], // (T, F, G, Q)
     pub comp_byps: Vec<usize>,
+    pub comp_params: [Vec<usize>; 5], // Threshold, Ratio, Attack, Release, Makeup
     pub comp_blend: Vec<usize>,
 }
 
@@ -410,10 +448,17 @@ mod transport {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     #[link(name = "cfgmgr32")]
     extern "system" {
@@ -498,13 +543,13 @@ mod transport {
         Some(list)
     }
 
-    type FnEnumerate = unsafe extern "C" fn() -> u32;
-    type FnGetCount = unsafe extern "C" fn() -> u32;
-    type FnOpenByIdx = unsafe extern "C" fn(u32, *mut usize) -> u32;
-    type FnClose = unsafe extern "C" fn(usize) -> u32;
-    type FnGetU32 = unsafe extern "C" fn(usize, *mut u32) -> u32;
-    type FnSetU32 = unsafe extern "C" fn(usize, u32) -> u32;
-    type FnVendorIn = unsafe extern "C" fn(
+    type FnEnumerate = unsafe extern "system" fn() -> u32;
+    type FnGetCount = unsafe extern "system" fn() -> u32;
+    type FnOpenByIdx = unsafe extern "system" fn(u32, *mut usize) -> u32;
+    type FnClose = unsafe extern "system" fn(usize) -> u32;
+    type FnGetU32 = unsafe extern "system" fn(usize, *mut u32) -> u32;
+    type FnSetU32 = unsafe extern "system" fn(usize, u32) -> u32;
+    type FnVendorIn = unsafe extern "system" fn(
         usize,
         u32,
         u8,
@@ -516,7 +561,7 @@ mod transport {
         *mut u32,
         u32,
     ) -> u32;
-    type FnVendorOut = unsafe extern "C" fn(
+    type FnVendorOut = unsafe extern "system" fn(
         usize,
         u32,
         u8,
@@ -528,8 +573,8 @@ mod transport {
         *mut u32,
         u32,
     ) -> u32;
-    type FnGetInstId = unsafe extern "C" fn(usize, *mut u16, u32) -> u32;
-    type FnGetDevProps = unsafe extern "C" fn(usize, *mut u8) -> u32;
+    type FnGetInstId = unsafe extern "system" fn(usize, *mut u16, u32) -> u32;
+    type FnGetDevProps = unsafe extern "system" fn(usize, *mut u8) -> u32;
 
     pub struct TusbApi {
         module: *mut c_void,
@@ -614,9 +659,24 @@ mod transport {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let module = unsafe {
+                let m = LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if !m.is_null() {
+                    m
+                } else {
+                    LoadLibraryExW(
+                        wide.as_ptr(),
+                        std::ptr::null_mut(),
+                        LOAD_WITH_ALTERED_SEARCH_PATH,
+                    )
+                }
+            };
             if module.is_null() {
-                return Err(format!("LoadLibraryW failed for {}", path.display()));
+                return Err(format!("LoadLibraryExW failed for {}", path.display()));
             }
             let mut guard = LibGuard(module);
             unsafe {
@@ -698,6 +758,14 @@ mod transport {
             &self,
             preferred_id: Option<&str>,
         ) -> (Result<(TusbDevice<'_>, UsbDeviceInfo), String>, Vec<UsbDeviceInfo>) {
+            // Check Windows PnP (`cfgmgr32`) passively FIRST: when zero Audient MK3 USB devices
+            // are physically present on the bus, never hammer `audientusbaudio.sys` with
+            // `TUSBAUDIO_EnumerateDevices` driver IOCTLs.
+            if let Some(passive) = passive_scan_mk3_devices() {
+                if passive.is_empty() {
+                    return (Err("No Audient USB device detected".into()), passive);
+                }
+            }
             unsafe {
                 let enum_st = (self.enumerate)();
                 let cnt = (self.get_count)();
@@ -731,10 +799,21 @@ mod transport {
                         );
                     };
                     let list = vec![info.clone()];
-                    if dev.is_control_ready() {
-                        return (Ok((dev, info)), list);
+                    match dev.probe_control_ready() {
+                        Ok(()) => return (Ok((dev, info)), list),
+                        Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) => {
+                            return (
+                                Err(format!(
+                                    "Audient {} USB control pipe unresponsive (0x{st:08X}) — unplug and replug USB cable to reset",
+                                    info.model
+                                )),
+                                list,
+                            );
+                        }
+                        Err(_) => {
+                            return (Err(format!("Audient {} still initializing", info.model)), list);
+                        }
                     }
-                    return (Err(format!("Audient {} still initializing", info.model)), list);
                 }
 
                 // Multi-device path: scan every index so the Device Switcher sees all MK3 units,
@@ -777,13 +856,24 @@ mod transport {
                         let st = (self.open_by_idx)(idx, &mut handle);
                         if st == 0 && handle != 0 {
                             let dev = TusbDevice { api: self, handle };
-                            if dev.is_control_ready() {
-                                return (Ok((dev, info.clone())), list);
+                            match dev.probe_control_ready() {
+                                Ok(()) => return (Ok((dev, info.clone())), list),
+                                Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) => {
+                                    return (
+                                        Err(format!(
+                                            "Audient {} USB control pipe unresponsive (0x{st:08X}) — unplug and replug USB cable to reset",
+                                            info.model
+                                        )),
+                                        list,
+                                    );
+                                }
+                                Err(_) => {
+                                    return (
+                                        Err(format!("Preferred Audient {} still initializing", info.model)),
+                                        list,
+                                    );
+                                }
                             }
-                            return (
-                                Err(format!("Preferred Audient {} still initializing", info.model)),
-                                list,
-                            );
                         }
                         return (
                             Err(format!(
@@ -796,15 +886,24 @@ mod transport {
                 }
 
                 let mut any_initializing = false;
+                let mut unresponsive_err: Option<String> = None;
                 for (idx, info) in candidates {
                     let mut handle: usize = 0;
                     let st = (self.open_by_idx)(idx, &mut handle);
                     if st == 0 && handle != 0 {
                         let dev = TusbDevice { api: self, handle };
-                        if dev.is_control_ready() {
-                            return (Ok((dev, info)), list);
+                        match dev.probe_control_ready() {
+                            Ok(()) => return (Ok((dev, info)), list),
+                            Err(cst) if matches!(cst, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) => {
+                                unresponsive_err = Some(format!(
+                                    "Audient {} USB control pipe unresponsive (0x{cst:08X}) — unplug and replug USB cable to reset",
+                                    info.model
+                                ));
+                            }
+                            Err(_) => {
+                                any_initializing = true;
+                            }
                         }
-                        any_initializing = true;
                     } else {
                         last_open_err = Some(format!(
                             "TUSBAUDIO_OpenDeviceByIndex({idx}) failed (0x{st:08X})"
@@ -812,6 +911,9 @@ mod transport {
                     }
                 }
 
+                if let Some(err) = unresponsive_err {
+                    return (Err(err), list);
+                }
                 if any_initializing {
                     return (Err("Audient MK3 device still initializing".into()), list);
                 }
@@ -873,7 +975,7 @@ mod transport {
                     len,
                     buf.as_mut_ptr(),
                     &mut ret,
-                    1000,
+                    250,
                 )
             };
             if st != 0 {
@@ -890,6 +992,17 @@ mod transport {
             w_value: u16,
             data: &[u8],
         ) -> Result<(), u32> {
+            self.vendor_out_with_timeout(b_req, entity, w_value, data, 250)
+        }
+
+        pub fn vendor_out_with_timeout(
+            &self,
+            b_req: u8,
+            entity: u8,
+            w_value: u16,
+            data: &[u8],
+            timeout_ms: u32,
+        ) -> Result<(), u32> {
             let mut ret: u32 = 0;
             let w_index = (entity as u16) << 8;
             let st = unsafe {
@@ -903,7 +1016,7 @@ mod transport {
                     data.len() as u16,
                     data.as_ptr(),
                     &mut ret,
-                    1000,
+                    timeout_ms,
                 )
             };
             if st != 0 {
@@ -919,12 +1032,15 @@ mod transport {
             if st == 0 && sr > 0 { Some(sr) } else { None }
         }
 
-        /// Check whether the hardware control endpoint is awake. Falls back to direct vendor
-        /// reads when Windows hasn't opened an audio stream yet (e.g. immediately after hot-plug).
-        pub fn is_control_ready(&self) -> bool {
-            self.get_sample_rate().is_some()
-                || self.vendor_in(0x01, 0x00, 0x0200, 4).is_ok()
-                || self.vendor_in(0x01, 0x04, 0x0A00, 2).is_ok()
+        /// Verify that the XMOS vendor control endpoint (`EP0`) actually responds to a real USB
+        /// transfer. Never rely on `get_sample_rate()`, which reads the Windows kernel driver's
+        /// cached state even when `EP0` is wedged (`TSTATUS_USBD_STATUS_XACT_ERROR` = `0xEF000011`).
+        pub fn probe_control_ready(&self) -> Result<(), u32> {
+            match self.vendor_in(0x01, 0x04, 0x0A00, 2) {
+                Ok(_) => Ok(()),
+                Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) => Err(st),
+                Err(_) => self.vendor_in(0x01, 0x00, 0x0200, 4).map(|_| ()),
+            }
         }
 
         pub fn set_sample_rate(&self, sr: u32) -> Result<(), u32> {
@@ -1001,6 +1117,7 @@ mod transport {
             // If GetDeviceProperties transiently returned empty serial on hot-plug, read it directly
             // from hardware so the stable per-device profile ID never drifts across reconnects.
             if serial.is_empty() {
+                let _ = self.vendor_out(0x01, 0x00, 0x0C00, &[1]);
                 if let Ok(b) = self.vendor_in(0x01, 0x00, 0x0100, 32) {
                     let clean: Vec<u8> = b.into_iter().take_while(|&c| c != 0 && c != 0xFF).collect();
                     let s = String::from_utf8_lossy(&clean).trim().to_string();
@@ -1317,6 +1434,17 @@ mod transport {
             Ok(())
         }
 
+        pub fn vendor_out_with_timeout(
+            &self,
+            b_req: u8,
+            entity: u8,
+            w_value: u16,
+            data: &[u8],
+            _timeout_ms: u32,
+        ) -> Result<(), u32> {
+            self.vendor_out(b_req, entity, w_value, data)
+        }
+
         pub fn get_sample_rate(&self) -> Option<u32> {
             self.vendor_in(0x01, 0x00, 0x0200, 4)
                 .ok()
@@ -1505,7 +1633,7 @@ mod transport {
                 w_value,
                 w_index: (entity as u16) << 8,
                 w_length: len,
-                timeout: 1000,
+                timeout: 250,
                 data: buf.as_mut_ptr() as *mut c_void,
             };
             let ret = unsafe { ioctl(self.file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl) };
@@ -1523,13 +1651,24 @@ mod transport {
             w_value: u16,
             data: &[u8],
         ) -> Result<(), u32> {
+            self.vendor_out_with_timeout(b_req, entity, w_value, data, 250)
+        }
+
+        pub fn vendor_out_with_timeout(
+            &self,
+            b_req: u8,
+            entity: u8,
+            w_value: u16,
+            data: &[u8],
+            timeout_ms: u32,
+        ) -> Result<(), u32> {
             let mut ctrl = UsbdevfsCtrlTransfer {
                 b_request_type: 0x41, // OUT | Vendor | Interface
                 b_request: b_req,
                 w_value,
                 w_index: (entity as u16) << 8,
                 w_length: data.len() as u16,
-                timeout: 1000,
+                timeout: timeout_ms,
                 data: data.as_ptr() as *mut c_void,
             };
             let ret = unsafe { ioctl(self.file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl) };
@@ -1605,6 +1744,7 @@ mod transport {
     impl<'a> TusbDevice<'a> {
         pub fn vendor_in(&self, _: u8, _: u8, _: u16, _: u16) -> Result<Vec<u8>, u32> { Err(1) }
         pub fn vendor_out(&self, _: u8, _: u8, _: u16, _: &[u8]) -> Result<(), u32> { Err(1) }
+        pub fn vendor_out_with_timeout(&self, _: u8, _: u8, _: u16, _: &[u8], _: u32) -> Result<(), u32> { Err(1) }
         pub fn get_sample_rate(&self) -> Option<u32> { None }
         pub fn set_sample_rate(&self, _: u32) -> Result<(), u32> { Err(1) }
         pub fn set_clock_source(&self, _: u32) -> Result<(), u32> { Err(1) }
@@ -1692,55 +1832,109 @@ fn lookup_vm(vm_id: i32, opts: &[(i32, &str)]) -> ValueTreeNode {
     )
 }
 
+#[inline]
+fn pace_ep0_read() {
+    std::thread::sleep(std::time::Duration::from_micros(250));
+}
+
+fn vendor_out_retry(
+    dev: &TusbDevice<'_>,
+    b_req: u8,
+    ent: u8,
+    w_value: u16,
+    data: &[u8],
+) -> Result<(), u32> {
+    let mut last_err = 0u32;
+    for attempt in 0..3 {
+        match dev.vendor_out(b_req, ent, w_value, data) {
+            Ok(()) => {
+                pace_ep0_write();
+                return Ok(());
+            }
+            Err(st) => {
+                last_err = st;
+                #[cfg(target_os = "windows")]
+                if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) {
+                    return Err(st);
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn hw_get_u8(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8, default: u8) -> u8 {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 1)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 1)
         .ok()
         .and_then(|b| b.first().copied())
-        .unwrap_or(default)
+        .unwrap_or(default);
+    pace_ep0_read();
+    res
 }
 
 /// Like `hw_get_q88`, but distinguishes a failed/short read (device still booting) from a real value.
 fn hw_try_q88(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8) -> Option<f64> {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
         .ok()
         .filter(|b| b.len() >= 2)
-        .map(|b| q88_to_db(&b))
+        .map(|b| q88_to_db(&b));
+    pace_ep0_read();
+    res
 }
 
 fn hw_get_q88(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8, default: f64) -> f64 {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
         .ok()
         .filter(|b| b.len() >= 2)
         .map(|b| q88_to_db(&b))
-        .unwrap_or(default)
+        .unwrap_or(default);
+    pace_ep0_read();
+    res
 }
 
 fn hw_get_u16(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8, default: u16) -> u16 {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 2)
         .ok()
         .filter(|b| b.len() >= 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .unwrap_or(default)
+        .unwrap_or(default);
+    pace_ep0_read();
+    res
 }
 
 fn hw_get_q24_8(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8, default: f64) -> f64 {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 4)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 4)
         .ok()
         .filter(|b| b.len() >= 4)
         .map(|b| (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64) / 256.0)
-        .unwrap_or(default)
+        .unwrap_or(default);
+    pace_ep0_read();
+    res
 }
 
 fn hw_get_u32(dev: &TusbDevice<'_>, ent: u8, cs: u8, ch: u8, default: u32) -> u32 {
-    dev.vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 4)
+    let res = dev
+        .vendor_in(BREQ_PARAM, ent, ((cs as u16) << 8) | (ch as u16), 4)
         .ok()
         .filter(|b| b.len() >= 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .unwrap_or(default)
+        .unwrap_or(default);
+    pace_ep0_read();
+    res
 }
 
 fn hw_get_room_eq_band(dev: &TusbDevice<'_>, cs: u8, ch: u8, def_t: i32, def_f: f64, def_q: f64) -> (i32, f64, f64, f64) {
-    if let Ok(b) = dev.vendor_in(BREQ_PARAM, ENT_ROOM, ((cs as u16) << 8) | (ch as u16), 8) {
+    let raw = dev.vendor_in(BREQ_PARAM, ENT_ROOM, ((cs as u16) << 8) | (ch as u16), 8);
+    pace_ep0_read();
+    if let Ok(b) = raw {
         if b.len() >= 8 {
             let t = u16::from_le_bytes([b[0], b[1]]) as i32;
             let f = u16::from_le_bytes([b[2], b[3]]) as f64;
@@ -1767,7 +1961,9 @@ fn sanitize_orbit_raw(raw: u8) -> i32 {
 }
 
 fn hw_get_eq_band(dev: &TusbDevice<'_>, cs: u8, ch: u8, def_t: i32, def_f: f64, def_q: f64) -> (i32, f64, f64, f64) {
-    if let Ok(b) = dev.vendor_in(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), 8) {
+    let raw = dev.vendor_in(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), 8);
+    pace_ep0_read();
+    if let Ok(b) = raw {
         if b.len() >= 8 {
             let t = u16::from_le_bytes([b[0], b[1]]) as i32;
             let f = u16::from_le_bytes([b[2], b[3]]) as f64;
@@ -1807,33 +2003,33 @@ fn hw_out_src_to_ui(code: u8, is_hp: bool) -> i32 {
     }
 }
 
-fn ui_out_src_to_hw(ui_val: i32, side: u8, is_hp: bool) -> u8 {
-    let s = side & 1;
+fn ui_out_src_to_hw(ui_val: i32, ch: u8, is_hp: bool) -> u8 {
+    let s = ch & 1;
     if is_hp {
         match ui_val {
-            0 => 0x2B + s, // HP MAIN
-            1 => 0x1E + s, // MIX A
-            2 => 0x20 + s, // MIX B
-            _ => 0x0A + s, // VIRTUAL THRU
+            0 => 0x2B + s,          // HP MAIN
+            1 => 0x1E + s,          // MIX A
+            2 => 0x20 + s,          // MIX B
+            _ => 0x0A + ch.min(5),  // VIRTUAL THRU (HP1 ch=4,5 -> 0x0E,0x0F = Comp Out 5+6)
         }
     } else {
         match ui_val {
-            0 => 0x27 + s, // MAIN
-            1 => 0x29 + s, // ALT
-            2 => 0x1E + s, // MIX A
-            3 => 0x20 + s, // MIX B
-            _ => 0x0A + s, // VIRTUAL THRU
+            0 => 0x27 + s,          // MAIN
+            1 => 0x29 + s,          // ALT
+            2 => 0x1E + s,          // MIX A
+            3 => 0x20 + s,          // MIX B
+            _ => 0x0A + ch.min(5),  // VIRTUAL THRU (OUT 1+2 -> 0x0A,0x0B; OUT 3+4 -> 0x0C,0x0D)
         }
     }
 }
 
-fn ui_lb_src_to_hw(ui_val: i32, side: u8) -> u8 {
+fn ui_lb_src_to_hw(ui_val: i32, virt_pair: i32, side: u8) -> u8 {
     let s = side & 1;
     match ui_val {
         0 => 0x27 + s, // MAIN MIX
         1 => 0x1E + s, // MIX A
         2 => 0x20 + s, // MIX B
-        _ => 0x0A + s, // VIRTUAL THRU
+        _ => 0x0A + ((virt_pair.clamp(0, 2) as u8) * 2) + s, // VIRTUAL THRU (1+2, 3+4, 5+6)
     }
 }
 
@@ -1936,18 +2132,11 @@ pub fn write_fn_key_mode(
     (watch, bytes)
 }
 
-/// Read the complete live iD MK3 state directly over USB and build the ValueTree + binding map.
-/// Always polls live hardware state (48V, Glow, Lift, Orbit, Gain, Main/HP1, Mixer, EQ, Comp, etc.);
-/// applies pro studio defaults for monitor preferences on first launch (`!settings.initialized`).
-pub fn build_direct_context(
-    dev: &TusbDevice<'_>,
-    pid: u16,
-    settings: &DirectUsbSettings,
-    custom_fn_binding: Option<[u8; 4]>,
-) -> DirectContext {
-    let model_name = dev.detect_model_name();
-    let serial = dev
-        .vendor_in(BREQ_PARAM, ENT_SYSTEM, 0x0100, 32)
+/// Wake the unit's host-online control state (`ENT_SYSTEM cs=0x0C = 1`) and read its hardware
+/// serial string from `ENT_SYSTEM cs=0x01` (returns empty string if unavailable).
+pub fn read_hardware_serial(dev: &TusbDevice<'_>) -> String {
+    let _ = dev.vendor_out(BREQ_PARAM, ENT_SYSTEM, 0x0C00, &[1]);
+    dev.vendor_in(BREQ_PARAM, ENT_SYSTEM, 0x0100, 32)
         .ok()
         .map(|b| {
             let clean: Vec<u8> = b
@@ -1956,9 +2145,36 @@ pub fn build_direct_context(
                 .collect();
             String::from_utf8_lossy(&clean).trim().to_string()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let mut sr = dev
+/// Read the complete live iD MK3 state directly over USB and build the ValueTree + binding map.
+/// Always polls live hardware state (48V, Glow, Lift, Orbit, Gain, Main/HP1, EQ, Comp, etc.);
+/// restores saved software settings when `prefer_saved_state` is true, and commits all mixer
+/// crosspoints, bus masters, and active DSP filters onto hardware DSP.
+#[allow(dead_code)]
+pub fn build_direct_context(
+    dev: &TusbDevice<'_>,
+    pid: u16,
+    settings: &DirectUsbSettings,
+    custom_fn_binding: Option<[u8; 4]>,
+) -> DirectContext {
+    build_direct_context_inner(dev, pid, settings, custom_fn_binding, true)
+}
+
+fn build_direct_context_inner(
+    dev: &TusbDevice<'_>,
+    pid: u16,
+    settings: &DirectUsbSettings,
+    custom_fn_binding: Option<[u8; 4]>,
+    prefer_saved_state: bool,
+) -> DirectContext {
+    let model_name = dev.detect_model_name();
+    // Wake host-online control state early so DSP/mixer/serial registers respond cleanly after cold boot
+    let _ = dev.vendor_out(BREQ_PARAM, ENT_SYSTEM, 0x0C00, &[1]);
+    let serial = read_hardware_serial(dev);
+
+    let sr = dev
         .get_sample_rate()
         .or_else(|| {
             dev.vendor_in(BREQ_PARAM, ENT_SYSTEM, 0x0200, 4)
@@ -1967,38 +2183,19 @@ pub fn build_direct_context(
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         })
         .unwrap_or(48000);
+    pace_ep0_read();
     let raw_clk = hw_get_u8(dev, ENT_SYSTEM, 0x03, 0, 0);
-    let mut clk_src = if raw_clk <= 4 { raw_clk as i32 } else { 0 };
+    let clk_src = if raw_clk <= 4 { raw_clk as i32 } else { 0 };
     let buf_size = settings.buffer_size;
 
-    // Restore user's saved Audio Engine settings (Sample Rate, Buffer Size, Clock Source) on connect
-    if let Some(saved_sr) = settings.sample_rate {
-        if saved_sr > 0 && saved_sr as u32 != sr {
-            if dev.set_sample_rate(saved_sr as u32).is_ok() {
-                sr = saved_sr as u32;
-            }
-        }
-    }
-    if let Some(saved_clk) = settings.clock_source {
-        if saved_clk != clk_src {
-            let _ = dev.set_clock_source(saved_clk as u32);
-            let _ = dev.vendor_out(BREQ_PARAM, ENT_SYSTEM, 0x0300, &[saved_clk as u8]);
-            clk_src = saved_clk;
-        }
-    }
-    if buf_size > 0 {
-        let _ = dev.set_asio_buffer_size(buf_size as u32);
-    }
-
+    // Never force `set_sample_rate`, `set_clock_source`, or `set_asio_buffer_size` automatically on
+    // connect/hot-plug: Windows `AudioSrv` / CoreAudio owns active stream format bring-up, and
+    // reconfiguring the UAC2 clock during hot-plug tears down active WDM streams and resets XMOS DSP.
     let dsp_editable = sr <= 96000;
 
-    // First-time Direct USB launch: seed pro monitor defaults onto hardware where appropriate
-    // (never touches 48V, Glow, Lift, Orbit, Gain, Main/HP1 Vol, or Mixer — those always come live from hardware).
-    if !settings.initialized {
-        let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x0400, &db_to_q88(settings.dim_atten));
-        let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x1300, &db_to_q88(settings.ref_vol));
-        let _ = dev.vendor_out(BREQ_PARAM, ENT_DIGITAL, 0x0100, &[settings.opt_mode as u8]);
-    }
+    // Collect connect-time register writes and flush them strictly AFTER the final `0x0C00 = [1]`
+    // host-online handshake using `vendor_out_retry` so hot-plug writes are never dropped or reset.
+    let mut pending_reg_writes: Vec<(u8, u16, Vec<u8>)> = Vec::new();
 
     // Use exact fixed hardware mixer channel counts for the 4 Audient MK3 models (match PID first,
     // fall back to exact model name so e.g. "iD14" can never false-match "iD1").
@@ -2016,8 +2213,11 @@ pub fn build_direct_context(
 
     let mut path_to_hw: HashMap<Vec<usize>, HwBinding> = HashMap::new();
     let mut hw_to_path: HashMap<HwRegKey, Vec<usize>> = HashMap::new();
+    let mut bus_vol_paths: HashMap<u8, Vec<usize>> = HashMap::new();
     let mut mixer_ch_paths: HashMap<(u8, u8), MixerChPaths> = HashMap::new();
     let mut input_dsp_paths: HashMap<u8, InputDspPaths> = HashMap::new();
+    let mut reverb_paths: Option<(Vec<usize>, Vec<usize>, Vec<usize>)> = None;
+    let mut room_eq_paths: Vec<Vec<usize>> = Vec::new();
 
     // Base path of State: [0 (Devices), 0 (Device), 1 (State)]
     let dev_p = vec![0usize, 0usize];
@@ -2052,7 +2252,20 @@ pub fn build_direct_context(
     // --- 0: System ---
     let sys_p = [state_p.as_slice(), &[0]].concat();
     let global_mute = if hw_get_u8(dev, ENT_SYSTEM, 0x0A, 0, 0) == 1 { 1 } else { 0 };
-    let fp_mtr_src = if hw_get_u8(dev, ENT_SYSTEM, 0x0B, 0, 0) == 1 { 1 } else { 0 };
+    let hw_fp_mtr = if hw_get_u8(dev, ENT_SYSTEM, 0x0B, 0, 0) == 1 { 1 } else { 0 };
+    let fp_mtr_src = if prefer_saved_state {
+        if let Some(fp_src) = settings.fp_mtr_src {
+            let norm = if fp_src != 0 { 1 } else { 0 };
+            if norm != hw_fp_mtr {
+                pending_reg_writes.push((ENT_SYSTEM, 0x0B00, vec![norm as u8]));
+            }
+            norm
+        } else {
+            hw_fp_mtr
+        }
+    } else {
+        hw_fp_mtr
+    };
     let fn_active = if hw_get_u8(dev, ENT_MONITOR, 0x0E, 0, 0) == 1 { 1 } else { 0 };
     let sys_node = node(
         "System",
@@ -2086,7 +2299,17 @@ pub fn build_direct_context(
     // --- 1: DigitalInputs ---
     let dig_p = [state_p.as_slice(), &[1]].concat();
     let raw_opt = hw_get_u8(dev, ENT_DIGITAL, 0x01, 0, settings.opt_mode as u8);
-    let opt_mode = if raw_opt <= 1 { raw_opt as i32 } else { settings.opt_mode };
+    let opt_mode = if prefer_saved_state && settings.initialized {
+        let want = settings.opt_mode.clamp(0, 1);
+        if raw_opt <= 1 && (raw_opt as i32) != want {
+            pending_reg_writes.push((ENT_DIGITAL, 0x0100, vec![want as u8]));
+        }
+        want
+    } else if raw_opt <= 1 {
+        raw_opt as i32
+    } else {
+        settings.opt_mode.clamp(0, 1)
+    };
     let dig_node = node(
         "DigitalInputs",
         vec![],
@@ -2120,6 +2343,8 @@ pub fn build_direct_context(
     hw_to_path.insert(HwRegKey { entity: ENT_SMARTGAIN, cs: 0x00, ch: 0 }, [sg_p.as_slice(), &[0]].concat());
 
     // Input Channels 0..total_inputs
+    let mut pending_pol_sync: Vec<u8> = Vec::new();
+    let mut pending_eq_byps_sync: Vec<u8> = Vec::new();
     for ch in 0..total_inputs {
         let is_analog = ch < analog_count;
         let child_idx = input_children.len();
@@ -2130,7 +2355,7 @@ pub fn build_direct_context(
         let mut hpf_freq_p = None;
         let mut pol_p = None;
 
-        if is_analog {
+        let rec_src_path_for_ch = if is_analog {
             let raw_gain = hw_get_q88(dev, ENT_INPUTS, 0x00, ch, 0.0);
             let gain = if (-0.5..=76.0).contains(&raw_gain) { raw_gain.clamp(0.0, 75.0) } else { 0.0 };
             let raw_trim = hw_get_q88(dev, ENT_INPUTS, 0x02, ch, 0.0);
@@ -2143,7 +2368,20 @@ pub fn build_direct_context(
             let lift = if hw_get_u8(dev, ENT_INPUTS, 0x0A, ch, 0) == 1 { 1 } else { 0 };
             let hpf_en = if hw_get_u8(dev, ENT_INPUTS, 0x0B, ch, 0) == 1 { 1 } else { 0 };
             let armed = if hw_get_u8(dev, ENT_INPUTS, 0x08, ch, 0) == 1 { 1 } else { 0 };
-            let stereo_link = if hw_get_u8(dev, ENT_INPUTS, 0x0C, ch, 0) == 1 { 1 } else { 0 };
+            let hw_stereo_link = if hw_get_u8(dev, ENT_INPUTS, 0x0C, ch, 0) == 1 { 1 } else { 0 };
+            let stereo_link = if prefer_saved_state && settings.initialized {
+                if let Some(&saved_sl) = settings.input_stereo_links.get(&ch) {
+                    let sl = if saved_sl != 0 { 1 } else { 0 };
+                    if sl != hw_stereo_link {
+                        pending_reg_writes.push((ENT_INPUTS, 0x0C00 | (ch as u16), vec![sl as u8]));
+                    }
+                    sl
+                } else {
+                    hw_stereo_link
+                }
+            } else {
+                hw_stereo_link
+            };
             let (_, raw_hpf_freq, _, _) = hw_get_eq_band(dev, 0x06, ch, 3, 100.0, 0.71);
             let hpf_freq = if (20.0..=500.0).contains(&raw_hpf_freq) { raw_hpf_freq } else { 100.0 };
 
@@ -2162,7 +2400,14 @@ pub fn build_direct_context(
             add_p(param_f64("Trim", trim, None, true), HwBinding::InputTrim { ch }, Some((ENT_INPUTS, 0x02)));
             add_p(param_int("Mute", mute, None, true), HwBinding::InputBool { ch, cs: 0x01 }, Some((ENT_INPUTS, 0x01)));
             add_p(param_int("48V", p48, None, true), HwBinding::InputBool { ch, cs: 0x05 }, Some((ENT_INPUTS, 0x05)));
-            let saved_plrty = settings.input_polarity.get(&ch).copied().unwrap_or(0);
+            let saved_plrty = if prefer_saved_state {
+                settings.input_polarity.get(&ch).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if prefer_saved_state && settings.initialized && saved_plrty != 0 {
+                pending_pol_sync.push(ch);
+            }
             pol_p = Some(add_p(param_int("plrty", saved_plrty, None, true), HwBinding::InputPolarity { ch }, None));
             hpf_en_p = Some(add_p(param_int("HpfEnable", hpf_en, None, true), HwBinding::InputHpfEnable { ch }, Some((ENT_INPUTS, 0x0B))));
             hpf_freq_p = Some(add_p(param_f64("HpfFreq", hpf_freq, None, true), HwBinding::InputHpfFreq { ch }, None));
@@ -2173,7 +2418,7 @@ pub fn build_direct_context(
                 add_p(param_int("StereoLink", stereo_link, None, true), HwBinding::InputBool { ch, cs: 0x0C }, Some((ENT_INPUTS, 0x0C)));
             }
             let rec_fx = if hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) == 1 { 1 } else { 0 };
-            add_p(param_int("RecSrc", rec_fx, None, dsp_editable), HwBinding::InputBool { ch, cs: 0x0D }, Some((ENT_INPUTS, 0x0D)));
+            let rec_src_p = add_p(param_int("RecSrc", rec_fx, None, dsp_editable), HwBinding::InputBool { ch, cs: 0x0D }, Some((ENT_INPUTS, 0x0D)));
 
             // SmartGain arm child (ent=0x01, cs=0x08, ch)
             let sg_ch_idx = ch_children.len();
@@ -2181,17 +2426,23 @@ pub fn build_direct_context(
             ch_children.push(node("SmartGain", vec![], vec![param_int("Armed", armed, None, true)]));
             path_to_hw.insert(sg_ch_p.clone(), HwBinding::SmartGainArm { ch });
             hw_to_path.insert(HwRegKey { entity: ENT_INPUTS, cs: 0x08, ch }, sg_ch_p);
+            rec_src_p
         } else {
             let raw_dtrim = hw_get_q88(dev, ENT_INPUTS, 0x02, ch, 0.0);
             let trim = if (-12.5..=16.0).contains(&raw_dtrim) { raw_dtrim.clamp(-12.0, 15.0) } else { 0.0 };
             let idx = ch_children.len();
             ch_children.push(param_f64("Trim", trim, None, true));
-            path_to_hw.insert([ch_p.as_slice(), &[idx]].concat(), HwBinding::InputTrim { ch });
+            let trim_p = [ch_p.as_slice(), &[idx]].concat();
+            path_to_hw.insert(trim_p.clone(), HwBinding::InputTrim { ch });
+            hw_to_path.insert(HwRegKey { entity: ENT_INPUTS, cs: 0x02, ch }, trim_p);
             let rec_fx = if hw_get_u8(dev, ENT_INPUTS, 0x0D, ch, 0) == 1 { 1 } else { 0 };
             let r_idx = ch_children.len();
             ch_children.push(param_int("RecSrc", rec_fx, None, dsp_editable));
-            path_to_hw.insert([ch_p.as_slice(), &[r_idx]].concat(), HwBinding::InputBool { ch, cs: 0x0D });
-        }
+            let rec_p = [ch_p.as_slice(), &[r_idx]].concat();
+            path_to_hw.insert(rec_p.clone(), HwBinding::InputBool { ch, cs: 0x0D });
+            hw_to_path.insert(HwRegKey { entity: ENT_INPUTS, cs: 0x0D, ch }, rec_p.clone());
+            rec_p
+        };
 
         // DSP Order directly on Channel: hardware ent=0x07 cs=0x05 (1 = EQ->COMP [UI 0], 0 = COMP->EQ [UI 1])
         let hw_order = hw_get_u8(dev, ENT_DSP, 0x05, ch, 1);
@@ -2200,7 +2451,7 @@ pub fn build_direct_context(
         ch_children.push(param_int("DspOrder", ui_order, None, dsp_editable));
         let order_p = [ch_p.as_slice(), &[order_idx]].concat();
         path_to_hw.insert(order_p.clone(), HwBinding::DspOrder { ch });
-        hw_to_path.insert(HwRegKey { entity: ENT_DSP, cs: 0x05, ch }, order_p);
+        hw_to_path.insert(HwRegKey { entity: ENT_DSP, cs: 0x05, ch }, order_p.clone());
 
         // EQ node (APF + 4 parametric bands)
         let eq_idx = ch_children.len();
@@ -2216,11 +2467,27 @@ pub fn build_direct_context(
             }
             hw_bands.push((bt, bf, bg, bq));
         }
-        let eq_byps = settings
-            .eq_bypass
-            .get(&ch)
-            .copied()
-            .unwrap_or(if any_eq_active { 0 } else { 1 });
+        // If all 4 bands read back as bypassed (T == 11) on factory/uninitialized hardware,
+        // initialize their filter shapes to standard Low-Shelf / Peak / Peak / High-Shelf at 0 dB
+        // (while keeping `eqByps = 1` until enabled) so EQ knobs and curve dots work immediately.
+        if hw_bands.iter().all(|&(bt, _, _, _)| bt == 11) {
+            for (b, slot) in hw_bands.iter_mut().enumerate() {
+                slot.0 = defaults[b].0;
+            }
+        }
+        let hw_eq_byps = if any_eq_active { 0 } else { 1 };
+        let eq_byps = if prefer_saved_state {
+            if let Some(&saved_eb) = settings.eq_bypass.get(&ch) {
+                if settings.initialized && dsp_editable && saved_eb != hw_eq_byps {
+                    pending_eq_byps_sync.push(ch);
+                }
+                saved_eb
+            } else {
+                hw_eq_byps
+            }
+        } else {
+            hw_eq_byps
+        };
 
         let mut eq_children: Vec<ValueTreeNode> = Vec::new();
         eq_children.push(param_int("eqByps", eq_byps, None, dsp_editable)); // 0
@@ -2297,13 +2564,22 @@ pub fn build_direct_context(
         let raw_blend = hw_get_u16(dev, ENT_DSP, 0x04, ch, 0);
         let byps = if raw_blend == 0 || raw_blend > 32767 { 1 } else { 0 };
         let blend = if byps == 1 {
-            settings.comp_blend.get(&ch).copied().unwrap_or(1.0).clamp(0.0, 1.0)
+            if prefer_saved_state {
+                settings.comp_blend.get(&ch).copied().unwrap_or(1.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
         } else {
             (raw_blend as f64 / 32767.0).clamp(0.0, 1.0)
         };
         let raw_makeup = hw_get_q88(dev, ENT_DSP, 0x0E, ch, 0.0);
         let makeup = if (-0.5..=12.5).contains(&raw_makeup) { raw_makeup.clamp(0.0, 12.0) } else { 0.0 };
         let comp_byps_p = [comp_p.as_slice(), &[0]].concat();
+        let comp_th_p = [comp_p.as_slice(), &[1]].concat();
+        let comp_ra_p = [comp_p.as_slice(), &[2]].concat();
+        let comp_at_p = [comp_p.as_slice(), &[3]].concat();
+        let comp_re_p = [comp_p.as_slice(), &[4]].concat();
+        let comp_mk_p = [comp_p.as_slice(), &[5]].concat();
         let comp_blend_p = [comp_p.as_slice(), &[6]].concat();
         let comp_children = vec![
             param_int("byps", byps, None, dsp_editable),          // 0
@@ -2316,11 +2592,11 @@ pub fn build_direct_context(
         ];
         ch_children.push(node("Compressor", vec![], comp_children));
         path_to_hw.insert(comp_byps_p.clone(), HwBinding::CompBypassOrBlend { ch });
-        path_to_hw.insert([comp_p.as_slice(), &[1]].concat(), HwBinding::CompParam { ch, cs: 0x02 });
-        path_to_hw.insert([comp_p.as_slice(), &[2]].concat(), HwBinding::CompParam { ch, cs: 0x03 });
-        path_to_hw.insert([comp_p.as_slice(), &[3]].concat(), HwBinding::CompParam { ch, cs: 0x00 });
-        path_to_hw.insert([comp_p.as_slice(), &[4]].concat(), HwBinding::CompParam { ch, cs: 0x01 });
-        path_to_hw.insert([comp_p.as_slice(), &[5]].concat(), HwBinding::CompParam { ch, cs: 0x0E });
+        path_to_hw.insert(comp_th_p.clone(), HwBinding::CompParam { ch, cs: 0x02 });
+        path_to_hw.insert(comp_ra_p.clone(), HwBinding::CompParam { ch, cs: 0x03 });
+        path_to_hw.insert(comp_at_p.clone(), HwBinding::CompParam { ch, cs: 0x00 });
+        path_to_hw.insert(comp_re_p.clone(), HwBinding::CompParam { ch, cs: 0x01 });
+        path_to_hw.insert(comp_mk_p.clone(), HwBinding::CompParam { ch, cs: 0x0E });
         path_to_hw.insert(comp_blend_p.clone(), HwBinding::CompBypassOrBlend { ch });
 
         input_dsp_paths.insert(
@@ -2331,6 +2607,8 @@ pub fn build_direct_context(
                 polarity: pol_p,
                 apf_type: Some(apf_type_p),
                 apf_phase: Some(apf_phase_p),
+                rec_src: rec_src_path_for_ch,
+                dsp_order: order_p,
                 eq_byps: eq_byps_p,
                 eq_bands: [
                     band_paths_vec[0].clone(),
@@ -2339,6 +2617,7 @@ pub fn build_direct_context(
                     band_paths_vec[3].clone(),
                 ],
                 comp_byps: comp_byps_p,
+                comp_params: [comp_th_p, comp_ra_p, comp_at_p, comp_re_p, comp_mk_p],
                 comp_blend: comp_blend_p,
             },
         );
@@ -2358,6 +2637,7 @@ pub fn build_direct_context(
             ],
             ch_children,
         ));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let inputs_node = node("Inputs", vec![], input_children);
 
@@ -2370,15 +2650,25 @@ pub fn build_direct_context(
     let mid_side = if hw_get_u8(dev, ENT_MONITOR, 0x01, 0, 0) == 1 { 1 } else { 0 };
     let talkback = if hw_get_u8(dev, ENT_MONITOR, 0x05, 0, 0) == 1 { 1 } else { 0 };
     let raw_dim_atten = hw_get_q88(dev, ENT_MONITOR, 0x04, 0, settings.dim_atten);
-    let dim_atten = if raw_dim_atten <= -127.5 && settings.dim_atten > -127.5 {
-        let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x0400, &db_to_q88(settings.dim_atten));
+    let dim_atten = if prefer_saved_state && settings.initialized {
+        if (settings.dim_atten - raw_dim_atten).abs() > 0.05 {
+            pending_reg_writes.push((ENT_MONITOR, 0x0400, db_to_q88(settings.dim_atten).to_vec()));
+        }
+        settings.dim_atten
+    } else if raw_dim_atten <= -127.5 && settings.dim_atten > -127.5 {
+        pending_reg_writes.push((ENT_MONITOR, 0x0400, db_to_q88(settings.dim_atten).to_vec()));
         settings.dim_atten
     } else {
         raw_dim_atten
     };
     let raw_ref_vol = hw_get_q88(dev, ENT_MONITOR, 0x13, 0, settings.ref_vol);
-    let ref_vol = if raw_ref_vol <= -127.5 && settings.ref_vol > -127.5 {
-        let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x1300, &db_to_q88(settings.ref_vol));
+    let ref_vol = if prefer_saved_state && settings.initialized {
+        if (settings.ref_vol - raw_ref_vol).abs() > 0.05 {
+            pending_reg_writes.push((ENT_MONITOR, 0x1300, db_to_q88(settings.ref_vol).to_vec()));
+        }
+        settings.ref_vol
+    } else if raw_ref_vol <= -127.5 && settings.ref_vol > -127.5 {
+        pending_reg_writes.push((ENT_MONITOR, 0x1300, db_to_q88(settings.ref_vol).to_vec()));
         settings.ref_vol
     } else {
         raw_ref_vol
@@ -2447,7 +2737,7 @@ pub fn build_direct_context(
         (0x1E, "HS", 7, 8000.0, 0.71),
     ];
     let rc_p = [mc_p.as_slice(), &[14]].concat();
-    let build_room_eq_node = |ch: u8, spk_child_idx: usize, path_to_hw: &mut HashMap<Vec<usize>, HwBinding>| -> ValueTreeNode {
+    let mut build_room_eq_node = |ch: u8, spk_child_idx: usize, path_to_hw: &mut HashMap<Vec<usize>, HwBinding>| -> ValueTreeNode {
         let eq_p = [rc_p.as_slice(), &[spk_child_idx, 5]].concat();
         let mut bands = Vec::with_capacity(6);
         for (bi, &(cs, label, def_t, def_f, def_q)) in ROOM_EQ_SPEC.iter().enumerate() {
@@ -2466,6 +2756,7 @@ pub fn build_direct_context(
                 g_path: g_p.clone(),
                 q_path: q_p.clone(),
             };
+            room_eq_paths.push(t_p.clone());
             path_to_hw.insert(t_p, bind.clone());
             path_to_hw.insert(f_p, bind.clone());
             path_to_hw.insert(g_p, bind.clone());
@@ -2539,6 +2830,7 @@ pub fn build_direct_context(
     reg_mc(7, HwBinding::MonitorBool(0x01), Some((ENT_MONITOR, 0x01, 0)));
     reg_mc(8, HwBinding::MonitorBool(0x03), Some((ENT_MONITOR, 0x03, 0)));
     reg_mc(9, HwBinding::MonitorBool(0x05), Some((ENT_MONITOR, 0x05, 0)));
+    reg_mc(12, HwBinding::MainSrc, None);
 
     let hp1_p = [mc_p.as_slice(), &[13]].concat();
     path_to_hw.insert([hp1_p.as_slice(), &[0]].concat(), HwBinding::Hp1Src);
@@ -2563,14 +2855,55 @@ pub fn build_direct_context(
     // --- 4: Routers ---
     let routers_p = [state_p.as_slice(), &[4]].concat();
     let out_r_p = [routers_p.as_slice(), &[0]].concat();
+    let spk_sel_path = [out_r_p.as_slice(), &[0]].concat();
+    let rc_ms_bind = HwBinding::RoomSpkMuteSolo {
+        l_mute: [rc_p.as_slice(), &[5, 3]].concat(),
+        l_solo: [rc_p.as_slice(), &[5, 4]].concat(),
+        r_mute: [rc_p.as_slice(), &[6, 3]].concat(),
+        r_solo: [rc_p.as_slice(), &[6, 4]].concat(),
+        spk_sel_path: spk_sel_path.clone(),
+    };
+    path_to_hw.insert([rc_p.as_slice(), &[5, 3]].concat(), rc_ms_bind.clone());
+    path_to_hw.insert([rc_p.as_slice(), &[5, 4]].concat(), rc_ms_bind.clone());
+    path_to_hw.insert([rc_p.as_slice(), &[6, 3]].concat(), rc_ms_bind.clone());
+    path_to_hw.insert([rc_p.as_slice(), &[6, 4]].concat(), rc_ms_bind);
+
     let out0_src = hw_out_src_to_ui(hw_get_u8(dev, ENT_OUTPUTS, 0x00, 0, 0x27), false);
     let out1_src = hw_out_src_to_ui(hw_get_u8(dev, ENT_OUTPUTS, 0x00, 1, 0x28), false);
     let out2_src = hw_out_src_to_ui(hw_get_u8(dev, ENT_OUTPUTS, 0x00, 2, 0x27), false);
     let out3_src = hw_out_src_to_ui(hw_get_u8(dev, ENT_OUTPUTS, 0x00, 3, 0x28), false);
-    let lb_src = hw_out_src_to_ui(hw_get_u8(dev, ENT_OUTPUTS, 0x00, 6, 0x27), true);
+    let raw_lb0 = hw_get_u8(dev, ENT_OUTPUTS, 0x00, 6, 0x27);
+    let lb_src = hw_out_src_to_ui(raw_lb0, true);
+    let lb_virt_out = if (0x0A..=0x0F).contains(&raw_lb0) {
+        ((raw_lb0 - 0x0A) / 2) as i32
+    } else if prefer_saved_state {
+        settings.lb_virt_out.clamp(0, 2)
+    } else {
+        0
+    };
 
-    let out_link0 = settings.out_router_links.get(&0).copied().unwrap_or(1);
-    let out_link1 = settings.out_router_links.get(&1).copied().unwrap_or(1);
+    let out_link0 = if prefer_saved_state {
+        settings
+            .out_router_links
+            .get(&0)
+            .copied()
+            .unwrap_or(if out0_src == out1_src { 1 } else { 0 })
+    } else if out0_src == out1_src {
+        1
+    } else {
+        0
+    };
+    let out_link1 = if prefer_saved_state {
+        settings
+            .out_router_links
+            .get(&1)
+            .copied()
+            .unwrap_or(if out2_src == out3_src { 1 } else { 0 })
+    } else if out2_src == out3_src {
+        1
+    } else {
+        0
+    };
 
     let out_router = node(
         "Router",
@@ -2598,15 +2931,27 @@ pub fn build_direct_context(
             ),
         ],
     );
-    path_to_hw.insert([out_r_p.as_slice(), &[0]].concat(), HwBinding::MonitorBool(0x07));
-    hw_to_path.insert(HwRegKey { entity: ENT_MONITOR, cs: 0x07, ch: 0 }, [out_r_p.as_slice(), &[0]].concat());
-    path_to_hw.insert([out_r_p.as_slice(), &[1, 1, 0]].concat(), HwBinding::OutputSrc { ch: 0 });
+    let out0_src_p = [out_r_p.as_slice(), &[1, 1, 0]].concat();
+    let out2_src_p = [out_r_p.as_slice(), &[2, 2, 0]].concat();
+    path_to_hw.insert(spk_sel_path.clone(), HwBinding::MonitorBool(0x07));
+    hw_to_path.insert(HwRegKey { entity: ENT_MONITOR, cs: 0x07, ch: 0 }, spk_sel_path);
+    path_to_hw.insert(
+        [out_r_p.as_slice(), &[1, 0]].concat(),
+        HwBinding::OutRouterLink { even_ch: 0, even_src_path: out0_src_p.clone() },
+    );
+    path_to_hw.insert(out0_src_p, HwBinding::OutputSrc { ch: 0 });
     path_to_hw.insert([out_r_p.as_slice(), &[1, 2, 0]].concat(), HwBinding::OutputSrc { ch: 1 });
+    path_to_hw.insert(
+        [out_r_p.as_slice(), &[2, 0]].concat(),
+        HwBinding::OutRouterLink { even_ch: 2, even_src_path: out2_src_p.clone() },
+    );
     path_to_hw.insert([out_r_p.as_slice(), &[2, 1]].concat(), HwBinding::MonitorQ88(0x08));
-    path_to_hw.insert([out_r_p.as_slice(), &[2, 2, 0]].concat(), HwBinding::OutputSrc { ch: 2 });
+    path_to_hw.insert(out2_src_p, HwBinding::OutputSrc { ch: 2 });
     path_to_hw.insert([out_r_p.as_slice(), &[2, 3, 0]].concat(), HwBinding::OutputSrc { ch: 3 });
 
     let lb_r_p = [routers_p.as_slice(), &[1]].concat();
+    let lb_src_p = [lb_r_p.as_slice(), &[0, 0]].concat();
+    let lb_virt_p = [lb_r_p.as_slice(), &[0, 1]].concat();
     let lb_router = node(
         "Router",
         vec![("name", JuceVar::String("Loopback Router".into()))],
@@ -2615,11 +2960,16 @@ pub fn build_direct_context(
             vec![("index", JuceVar::Int(0))],
             vec![
                 param_int("Src", lb_src, None, true),
-                param_int("VirtOut", settings.lb_virt_out, None, true),
+                param_int("VirtOut", lb_virt_out, None, true),
             ],
         )],
     );
-    path_to_hw.insert([lb_r_p.as_slice(), &[0, 0]].concat(), HwBinding::LoopbackSrc);
+    let lb_binding = HwBinding::LoopbackRoute {
+        src_path: lb_src_p.clone(),
+        virt_path: lb_virt_p.clone(),
+    };
+    path_to_hw.insert(lb_src_p, lb_binding.clone());
+    path_to_hw.insert(lb_virt_p, lb_binding);
 
     let routers_node = node("Routers", vec![], vec![out_router, lb_router]);
 
@@ -2645,13 +2995,25 @@ pub fn build_direct_context(
     pair_specs.push((total_inputs + 6, Some(total_inputs + 7), false, true));
 
     let mut mix_children: Vec<ValueTreeNode> = Vec::new();
-    let mut unsynced_mixer: Vec<(u8, u8)> = Vec::new();
     let bus_names = ["Main Mix", "Mix A", "Mix B", "Reverb"];
     for bus in 0..4u8 {
         let bus_p = [mixer_p.as_slice(), &[bus as usize]].concat();
-        let bus_vol = hw_get_q88(dev, ENT_BUS_MASTER, 0x00, bus * 2, 0.0);
+        let hw_bus_vol = hw_get_q88(dev, ENT_BUS_MASTER, 0x00, bus * 2, 0.0);
+        let bus_vol = if prefer_saved_state && settings.initialized {
+            let bv = settings.bus_vols.get(&bus).copied().unwrap_or(hw_bus_vol);
+            if (bv - hw_bus_vol).abs() > 0.05 {
+                let q = db_to_q88(bv).to_vec();
+                pending_reg_writes.push((ENT_BUS_MASTER, (bus * 2) as u16, q.clone()));
+                pending_reg_writes.push((ENT_BUS_MASTER, (bus * 2 + 1) as u16, q));
+            }
+            bv
+        } else {
+            hw_bus_vol
+        };
         let mut bus_children: Vec<ValueTreeNode> = vec![param_f64("Vol", bus_vol, None, true)];
-        path_to_hw.insert([bus_p.as_slice(), &[0]].concat(), HwBinding::BusMasterVol { bus });
+        let bv_path = [bus_p.as_slice(), &[0]].concat();
+        path_to_hw.insert(bv_path.clone(), HwBinding::BusMasterVol { bus });
+        bus_vol_paths.insert(bus, bv_path);
 
         let cs_l = bus * 2 + 1;
         let cs_r = bus * 2 + 2;
@@ -2662,13 +3024,13 @@ pub fn build_direct_context(
 
             // Retry crosspoint reads briefly: right after a hot-plug the iD can NAK reads while it
             // finishes booting, and a failed read must never be mistaken for a real -inf fader.
-            let read_xp = |src: u8| -> Option<(f64, i32)> {
+            let read_xp = |src: u8| -> Option<((f64, i32), (f64, f64))> {
                 for attempt in 0..3 {
                     if let (Some(l), Some(r)) = (
                         hw_try_q88(dev, ENT_MIXER, cs_l, src),
                         hw_try_q88(dev, ENT_MIXER, cs_r, src),
                     ) {
-                        return Some(crosspoints_to_vol_pan(l, r));
+                        return Some((crosspoints_to_vol_pan(l, r), (l, r)));
                     }
                     if attempt < 2 {
                         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2676,16 +3038,22 @@ pub fn build_direct_context(
                 }
                 None
             };
-            let xp0 = read_xp(src0);
-            let xp1 = src1_opt.and_then(read_xp);
+            let xp0_full = read_xp(src0);
+            let xp1_full = src1_opt.and_then(read_xp);
+            let xp0 = xp0_full.map(|x| x.0);
+            let xp1 = xp1_full.map(|x| x.0);
             let stereo_default = if (is_host_pair || is_reverb_pair) && src1_opt.is_some() { 1 } else { 0 };
             let pair_key = format!("{bus}:{pair}");
             let stereo_link = if src1_opt.is_some() {
-                settings
-                    .mixer_links
-                    .get(&pair_key)
-                    .copied()
-                    .unwrap_or(stereo_default)
+                if prefer_saved_state {
+                    settings
+                        .mixer_links
+                        .get(&pair_key)
+                        .copied()
+                        .unwrap_or(stereo_default)
+                } else {
+                    stereo_default
+                }
             } else {
                 0
             };
@@ -2699,37 +3067,82 @@ pub fn build_direct_context(
                 String::new()
             };
 
-            let mut restore_ch = |src: u8, hw: Option<(f64, i32)>| -> (f64, i32, i32) {
+            let restore_ch = |src: u8, hw: Option<(f64, i32)>| -> (f64, i32, i32) {
                 let key = format!("{bus}:{src}");
                 let saved_m = settings.mixer_mutes.get(&key).copied();
+                let saved_v = settings.mixer_vols.get(&key).copied();
+                let saved_p = settings.mixer_pans.get(&key).copied();
+
+                if prefer_saved_state && settings.initialized && (saved_v.is_some() || saved_m.is_some()) {
+                    let hw_v = hw.map(|x| x.0);
+                    let hw_p = hw.map(|x| x.1).unwrap_or(0);
+                    let m = saved_m.unwrap_or_else(|| {
+                        if let Some(hv) = hw_v {
+                            if hv > -127.5 { 0 } else if bus == 3 { 1 } else { 0 }
+                        } else if bus == 3 {
+                            1
+                        } else {
+                            0
+                        }
+                    });
+                    let v = saved_v.unwrap_or_else(|| hw_v.unwrap_or(if bus == 3 { -12.0 } else { 0.0 }));
+                    let p = saved_p.unwrap_or(hw_p);
+                    return (v, p, m);
+                }
+
                 let Some((hw_v, hw_p)) = hw else {
-                    unsynced_mixer.push((bus, src));
-                    let m = saved_m.unwrap_or(if bus == 3 { 1 } else { 0 });
-                    let v = settings
-                        .mixer_vols
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(if bus == 3 { -12.0 } else { 0.0 });
-                    let p = settings.mixer_pans.get(&key).copied().unwrap_or(0);
+                    let m = if prefer_saved_state { saved_m.unwrap_or(if bus == 3 { 1 } else { 0 }) } else if bus == 3 { 1 } else { 0 };
+                    let v = if prefer_saved_state { saved_v.unwrap_or(if bus == 3 { -12.0 } else { 0.0 }) } else if bus == 3 { -12.0 } else { 0.0 };
+                    let p = if prefer_saved_state { saved_p.unwrap_or(0) } else { 0 };
                     return (v, p, m);
                 };
                 if hw_v > -127.5 {
                     (hw_v, hw_p, 0)
-                } else if saved_m == Some(1) {
-                    let v = settings
-                        .mixer_vols
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(if bus == 3 { -12.0 } else { 0.0 });
-                    let p = settings.mixer_pans.get(&key).copied().unwrap_or(hw_p);
+                } else if prefer_saved_state && saved_m == Some(1) {
+                    let v = saved_v.unwrap_or(if bus == 3 { -12.0 } else { 0.0 });
+                    let p = saved_p.unwrap_or(hw_p);
                     (v, p, 1)
                 } else {
-                    let m = saved_m.unwrap_or(if bus == 3 { 1 } else { 0 });
-                    let p = settings.mixer_pans.get(&key).copied().unwrap_or(hw_p);
+                    let m = if prefer_saved_state { saved_m.unwrap_or(if bus == 3 { 1 } else { 0 }) } else if bus == 3 { 1 } else { 0 };
+                    let p = if prefer_saved_state { saved_p.unwrap_or(hw_p) } else { hw_p };
                     (-128.0, p, m)
                 }
             };
-            let (v0, p0, m0) = restore_ch(src0, xp0);
+            let (v0, mut p0, m0) = restore_ch(src0, xp0);
+            let mut ch1_state = src1_opt.map(|src1| restore_ch(src1, xp1));
+            if let (Some(src1), Some((ref mut v1, ref mut p1, ref mut m1))) = (src1_opt, ch1_state.as_mut()) {
+                if stereo_link != 0 {
+                    *v1 = v0;
+                    *m1 = m0;
+                    let k0 = format!("{bus}:{src0}");
+                    let k1 = format!("{bus}:{src1}");
+                    let has_saved_pan = prefer_saved_state
+                        && (settings.mixer_pans.contains_key(&k0) || settings.mixer_pans.contains_key(&k1));
+                    if !has_saved_pan && p0 == 0 && *p1 == 0 {
+                        p0 = -64;
+                        *p1 = 64;
+                    }
+                }
+            }
+            let mut sync_xp_if_diff = |src: u8, vol: f64, pan: i32, mute: i32, hw_lr: Option<(f64, f64)>| {
+                if !(prefer_saved_state && settings.initialized) {
+                    return;
+                }
+                let (gl, gr) = vol_pan_to_crosspoints(vol, pan, mute != 0);
+                let differs = match hw_lr {
+                    Some((hl, hr)) => (gl - hl).abs() > 0.05 || (gr - hr).abs() > 0.05,
+                    None => true,
+                };
+                if differs {
+                    pending_reg_writes.push((ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), db_to_q88(gl).to_vec()));
+                    pending_reg_writes.push((ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), db_to_q88(gr).to_vec()));
+                }
+            };
+            sync_xp_if_diff(src0, v0, p0, m0, xp0_full.map(|x| x.1));
+            if let (Some(src1), Some((v1, p1, m1))) = (src1_opt, ch1_state) {
+                sync_xp_if_diff(src1, v1, p1, m1, xp1_full.map(|x| x.1));
+            }
+
             let mut pair_children = vec![
                 param_int("StereoLink", stereo_link, None, src1_opt.is_some()),
                 node(
@@ -2743,8 +3156,7 @@ pub fn build_direct_context(
                     ],
                 ),
             ];
-            if let Some(src1) = src1_opt {
-                let (v1, p1, m1) = restore_ch(src1, xp1);
+            if let Some((v1, p1, m1)) = ch1_state {
                 pair_children.push(node(
                     "Channel",
                     vec![("index", JuceVar::Int(1)), ("name", JuceVar::String(ch1_name))],
@@ -2765,12 +3177,13 @@ pub fn build_direct_context(
                 let pp = [pair_p.as_slice(), &[ci, 1]].concat();
                 let mp = [pair_p.as_slice(), &[ci, 2]].concat();
                 let sp = [pair_p.as_slice(), &[ci, 3]].concat();
-                let b = HwBinding::MixerChannel { bus, src };
-                path_to_hw.insert(vp.clone(), b.clone());
-                path_to_hw.insert(pp.clone(), b.clone());
-                path_to_hw.insert(mp.clone(), b.clone());
-                path_to_hw.insert(sp, b);
-                mixer_ch_paths.insert((bus, src), MixerChPaths { vol: vp, pan: pp, mute: mp });
+                let b_norm = HwBinding::MixerChannel { bus, src, is_solo: false };
+                let b_solo = HwBinding::MixerChannel { bus, src, is_solo: true };
+                path_to_hw.insert(vp.clone(), b_norm.clone());
+                path_to_hw.insert(pp.clone(), b_norm.clone());
+                path_to_hw.insert(mp.clone(), b_norm);
+                path_to_hw.insert(sp.clone(), b_solo);
+                mixer_ch_paths.insert((bus, src), MixerChPaths { vol: vp, pan: pp, mute: mp, solo: sp });
             };
             bind_ch(0, src0);
             if let Some(src1) = src1_opt {
@@ -2780,21 +3193,43 @@ pub fn build_direct_context(
         // Attach Reverb Engine parameters directly on Bus 3 ("Reverb") so mixer.js inspector finds them
         if bus == 3 {
             let raw_decay = hw_get_u16(dev, ENT_REVERB, 0x02, 0, 19660);
-            let rev_decay = if raw_decay <= 32768 { (raw_decay as f64) / 32768.0 } else { 0.6 };
+            let hw_decay = if raw_decay <= 32768 { ((raw_decay as f64) / 32767.0).clamp(0.0, 1.0) } else { 0.6 };
             let raw_damp = hw_get_u16(dev, ENT_REVERB, 0x03, 0, 8000);
-            let rev_damp_hz = if (20..=20000).contains(&raw_damp) { raw_damp as f64 } else { 8000.0 };
+            let hw_damp_hz = if (20..=20000).contains(&raw_damp) { raw_damp as f64 } else { 8000.0 };
             let raw_rev_blend = hw_get_u16(dev, ENT_REVERB, 0x04, 0, 26213);
-            let rev_blend = if raw_rev_blend <= 32768 { (raw_rev_blend as f64) / 32768.0 } else { 0.8 };
+            let hw_blend = if raw_rev_blend <= 32768 { ((raw_rev_blend as f64) / 32767.0).clamp(0.0, 1.0) } else { 0.8 };
+            let rev_decay = if prefer_saved_state { settings.reverb_decay.unwrap_or(hw_decay) } else { hw_decay };
+            let rev_damp_hz = if prefer_saved_state { settings.reverb_damping.unwrap_or(hw_damp_hz) } else { hw_damp_hz };
+            let rev_blend = if prefer_saved_state { settings.reverb_blend.unwrap_or(hw_blend) } else { hw_blend };
+            if dsp_editable && prefer_saved_state && settings.initialized {
+                if (rev_decay - hw_decay).abs() > 0.002 {
+                    let raw = (rev_decay * 32767.0).round().clamp(0.0, 32767.0) as u16;
+                    pending_reg_writes.push((ENT_REVERB, 0x0200, raw.to_le_bytes().to_vec()));
+                }
+                if (rev_damp_hz - hw_damp_hz).abs() > 1.0 {
+                    let raw = rev_damp_hz.round().clamp(0.0, 20000.0) as u16;
+                    pending_reg_writes.push((ENT_REVERB, 0x0300, raw.to_le_bytes().to_vec()));
+                }
+                if (rev_blend - hw_blend).abs() > 0.002 {
+                    let raw = (rev_blend * 32767.0).round().clamp(0.0, 32767.0) as u16;
+                    pending_reg_writes.push((ENT_REVERB, 0x0400, raw.to_le_bytes().to_vec()));
+                }
+            }
             let d_idx = bus_children.len();
             bus_children.push(param_f64("Decay", rev_decay, None, dsp_editable));
             bus_children.push(param_f64("Damping", rev_damp_hz, None, dsp_editable));
             bus_children.push(param_f64("Blend", rev_blend, None, dsp_editable));
-            path_to_hw.insert([bus_p.as_slice(), &[d_idx]].concat(), HwBinding::ReverbParam { cs: 0x02, scale: 32768.0 });
-            path_to_hw.insert([bus_p.as_slice(), &[d_idx + 1]].concat(), HwBinding::ReverbParam { cs: 0x03, scale: 1.0 });
-            path_to_hw.insert([bus_p.as_slice(), &[d_idx + 2]].concat(), HwBinding::ReverbParam { cs: 0x04, scale: 32768.0 });
+            let p_dec = [bus_p.as_slice(), &[d_idx]].concat();
+            let p_dmp = [bus_p.as_slice(), &[d_idx + 1]].concat();
+            let p_bln = [bus_p.as_slice(), &[d_idx + 2]].concat();
+            path_to_hw.insert(p_dec.clone(), HwBinding::ReverbParam { cs: 0x02, scale: 32767.0 });
+            path_to_hw.insert(p_dmp.clone(), HwBinding::ReverbParam { cs: 0x03, scale: 1.0 });
+            path_to_hw.insert(p_bln.clone(), HwBinding::ReverbParam { cs: 0x04, scale: 32767.0 });
+            reverb_paths = Some((p_dec, p_dmp, p_bln));
         }
 
         mix_children.push(node("Mix", vec![("name", JuceVar::String(bus_names[bus as usize].into()))], bus_children));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
     // Sources names child (index 4 under Mixer)
@@ -2871,8 +3306,16 @@ pub fn build_direct_context(
     // Finish host-online handshake so hardware event notifications are active,
     // then arm the physical Function button in hardware so it works immediately
     // even after a fresh power cycle without Audient Device Manager.
-    let _ = dev.vendor_out(BREQ_PARAM, ENT_SYSTEM, 0x0C00, &[1]);
+    let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_SYSTEM, 0x0C00, &[1]);
     let (fn_watch, expected_fn_bytes) = write_fn_key_mode(dev, settings.fn_key_mode, custom_fn_binding);
+
+    // Commit all diffed connect-time register writes strictly AFTER the `0x0C00 = [1]` handshake
+    // with retry-on-NAK so hot-plug mixer crosspoints (`Virt 3/4`, etc.) always latch into DSP RAM.
+    for (ent, w_val, payload) in pending_reg_writes {
+        if vendor_out_retry(dev, BREQ_PARAM, ent, w_val, &payload).is_err() {
+            break;
+        }
+    }
 
     let mut ctx = DirectContext {
         tree,
@@ -2889,44 +3332,30 @@ pub fn build_direct_context(
         custom_fn_binding,
         fn_watch,
         expected_fn_bytes,
-        sr_guard: settings
-            .sample_rate
-            .filter(|s| *s > 0)
-            .map(|s| (s as u32, std::time::Instant::now() + std::time::Duration::from_secs(6))),
+        bus_vol_paths,
         mixer_ch_paths,
         input_dsp_paths,
+        reverb_paths,
+        room_eq_paths,
     };
-    // Push any mixer channels we couldn't read back onto hardware so UI and audio always agree
-    if !unsynced_mixer.is_empty() {
+    // Only push soft-persisted DSP flags (`input_polarity` / `eq_bypass`) that actually differ
+    // from live hardware state — never flood the XMOS EP0 mailbox with unchanged filter writes.
+    if !pending_pol_sync.is_empty() || !pending_eq_byps_sync.is_empty() {
         let tree_snap = ctx.tree.clone();
-        for (bus, src) in unsynced_mixer {
-            if let Some(vol_p) = ctx.mixer_ch_paths.get(&(bus, src)).map(|p| p.vol.clone()) {
-                let v = tree_f64(&tree_snap, &vol_p, -128.0);
-                write_param_to_hardware(dev, &mut ctx, &tree_snap, &vol_p, &JuceVar::Double(v));
+        for ch in pending_pol_sync {
+            if let Some(pol_p) = ctx.input_dsp_paths.get(&ch).and_then(|d| d.polarity.clone()) {
+                let pol = tree_i32(&tree_snap, &pol_p, 0);
+                write_param_to_hardware(dev, &mut ctx, &tree_snap, &pol_p, &JuceVar::Int(pol));
+            }
+        }
+        for ch in pending_eq_byps_sync {
+            if let Some(eq_p) = ctx.input_dsp_paths.get(&ch).map(|d| d.eq_byps.clone()) {
+                let byps = tree_i32(&tree_snap, &eq_p, 1);
+                write_param_to_hardware(dev, &mut ctx, &tree_snap, &eq_p, &JuceVar::Int(byps));
             }
         }
     }
-    // Polarity and EQ bypass live only inside DSP filter coefficients and can't be read back, so
-    // re-assert the saved session state on every connect (the iD may have booted from an older
-    // flash Boot State, which would otherwise leave audio out of sync with what the UI shows).
-    {
-        let tree_snap = ctx.tree.clone();
-        let mut chans: Vec<u8> = ctx.input_dsp_paths.keys().copied().collect();
-        chans.sort_unstable();
-        for ch in chans {
-            let Some(dsp) = ctx.input_dsp_paths.get(&ch).cloned() else {
-                continue;
-            };
-            if let Some(pol_p) = dsp.polarity.as_ref() {
-                if tree_i32(&tree_snap, pol_p, 0) != 0 {
-                    write_param_to_hardware(dev, &mut ctx, &tree_snap, pol_p, &JuceVar::Int(1));
-                }
-            }
-            if dsp_editable && settings.eq_bypass.get(&ch).copied() == Some(1) {
-                write_param_to_hardware(dev, &mut ctx, &tree_snap, &dsp.eq_byps, &JuceVar::Int(1));
-            }
-        }
-    }
+
     // Seed watched front-panel registers with initial hardware values
     let _ = poll_watched_front_panel(dev, &mut ctx, true);
     ctx
@@ -2938,13 +3367,217 @@ pub fn build_direct_context_for_device(
     info: &UsbDeviceInfo,
     settings: &DirectUsbSettings,
     custom_fn_binding: Option<[u8; 4]>,
+    prefer_saved_state: bool,
 ) -> DirectContext {
-    let mut ctx = build_direct_context(dev, info.pid, settings, custom_fn_binding);
+    let mut ctx = build_direct_context_inner(dev, info.pid, settings, custom_fn_binding, prefer_saved_state);
     ctx.device_id = info.id.clone();
     if let Some(dev_node) = ctx.tree.get_path_mut(&[0, 0]) {
         dev_node.props.insert("deviceId".into(), JuceVar::String(info.id.clone()));
     }
     ctx
+}
+
+#[inline]
+fn pace_ep0_write() {
+    std::thread::sleep(std::time::Duration::from_micros(450));
+}
+
+fn resync_bus_crosspoints(dev: &TusbDevice<'_>, ctx: &DirectContext, tree: &ValueTreeNode, bus: u8) {
+    let cs_l = bus * 2 + 1;
+    let cs_r = bus * 2 + 2;
+    let mut srcs: Vec<u8> = ctx
+        .mixer_ch_paths
+        .keys()
+        .filter_map(|&(b, s)| if b == bus { Some(s) } else { None })
+        .collect();
+    srcs.sort_unstable();
+    let any_solo = srcs.iter().any(|&s| {
+        ctx.mixer_ch_paths
+            .get(&(bus, s))
+            .map(|p| tree_i32(tree, &p.solo, 0) != 0)
+            .unwrap_or(false)
+    });
+    for src in srcs {
+        if let Some(paths) = ctx.mixer_ch_paths.get(&(bus, src)) {
+            let vol = tree_f64(tree, &paths.vol, -128.0);
+            let pan = tree_i32(tree, &paths.pan, 0);
+            let ch_mute = tree_i32(tree, &paths.mute, 0) != 0;
+            let ch_solo = tree_i32(tree, &paths.solo, 0) != 0;
+            let muted = ch_mute || (any_solo && !ch_solo);
+            let (gl, gr) = vol_pan_to_crosspoints(vol, pan, muted);
+            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl));
+            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr));
+        }
+    }
+}
+
+/// Build the compact ordered list of mixer `(bus, src)` channels to gently drip-latch after USB
+/// connect/hot-plug once Windows `AudioSrv` finishes opening WDM `Virtual Output` streams:
+/// includes all Main Mix (`bus == 0`) channels plus any non-silent (`> -127.5 dB`) Aux/Reverb sends
+/// or channels whose hardware crosspoint readback differs from `ctx.tree`.
+pub fn collect_mixer_relatch_targets(ctx: &DirectContext) -> Vec<(u8, u8)> {
+    let mut keys: Vec<(u8, u8)> = ctx.mixer_ch_paths.keys().copied().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .filter(|&(bus, src)| {
+            if bus == 0 {
+                return true;
+            }
+            ctx.mixer_ch_paths
+                .get(&(bus, src))
+                .map(|p| tree_f64(&ctx.tree, &p.vol, -128.0) > -127.5)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Gently latch a small slice (`<= 4` channels) of mixer crosspoints + bus master gain onto
+/// hardware DSP so XMOS Tile 1's live audio mixer accumulator always matches the UI faders after
+/// Windows WDM stream bring-up without bursting `EP0`.
+pub fn relatch_mixer_slice(dev: &TusbDevice<'_>, ctx: &DirectContext, slice: &[(u8, u8)], include_bus_masters: bool) {
+    if include_bus_masters {
+        for bus in 0..4u8 {
+            if let Some(bv_path) = ctx.bus_vol_paths.get(&bus) {
+                let bv = tree_f64(&ctx.tree, bv_path, 0.0);
+                let q = db_to_q88(bv);
+                if vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q).is_err() {
+                    return;
+                }
+                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
+            }
+        }
+    }
+    for &(bus, src) in slice {
+        let Some(paths) = ctx.mixer_ch_paths.get(&(bus, src)) else {
+            continue;
+        };
+        let any_solo = ctx
+            .mixer_ch_paths
+            .iter()
+            .any(|(&(b, _), p)| b == bus && tree_i32(&ctx.tree, &p.solo, 0) != 0);
+        let vol = tree_f64(&ctx.tree, &paths.vol, -128.0);
+        let pan = tree_i32(&ctx.tree, &paths.pan, 0);
+        let ch_mute = tree_i32(&ctx.tree, &paths.mute, 0) != 0;
+        let ch_solo = tree_i32(&ctx.tree, &paths.solo, 0) != 0;
+        let muted = ch_mute || (any_solo && !ch_solo);
+        let (gl, gr) = vol_pan_to_crosspoints(vol, pan, muted);
+        let cs_l = bus * 2 + 1;
+        let cs_r = bus * 2 + 2;
+        if vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl)).is_err() {
+            return;
+        }
+        if vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Explicitly write all 4 Bus Master volumes (`ENT_BUS_MASTER`) and all mixer crosspoints
+/// (`ENT_MIXER`) from `ctx.tree` into the hardware DSP after sample-rate changes.
+pub fn resync_mixer_to_hardware(dev: &TusbDevice<'_>, ctx: &DirectContext) {
+    for bus in 0..4u8 {
+        if let Some(bv_path) = ctx.bus_vol_paths.get(&bus) {
+            let bv = tree_f64(&ctx.tree, bv_path, 0.0);
+            let q = db_to_q88(bv);
+            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q);
+            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
+        }
+        resync_bus_crosspoints(dev, ctx, &ctx.tree, bus);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Re-assert active SVF filter coefficients (`HPF`, `Polarity`/`APF`, `EQ Band 1..4`) for the
+/// current `sample_rate` and, on sample-rate transitions (`full_sr_resync = true`), re-push active
+/// `DspOrder`, `RecSrc`, `Compressor`, `Reverb`, and active `RoomEqBand` registers so returning
+/// from `176.4/192 kHz` to `<= 96 kHz` restores the active DSP chain cleanly without flooding EP0.
+pub fn resync_dsp_to_hardware(dev: &TusbDevice<'_>, ctx: &mut DirectContext, full_sr_resync: bool) {
+    let tree_snap = ctx.tree.clone();
+    let active_sr = [ctx.sample_rate];
+    let dsp_editable = ctx.sample_rate <= 96000;
+    let mut chans: Vec<u8> = ctx.input_dsp_paths.keys().copied().collect();
+    chans.sort_unstable();
+    for ch in chans {
+        let Some(dsp) = ctx.input_dsp_paths.get(&ch).cloned() else {
+            continue;
+        };
+        if let Some(hpf_p) = dsp.hpf_en.as_ref() {
+            let en = tree_i32(&tree_snap, hpf_p, 0);
+            if en != 0 {
+                let freq = dsp.hpf_freq.as_ref().map(|p| tree_f64(&tree_snap, p, 100.0)).unwrap_or(100.0);
+                let _ = dev.vendor_out(BREQ_PARAM, ENT_INPUTS, 0x0B00 | (ch as u16), &[1]);
+                push_eq_band_to_hw(dev, ch, 0x06, 0, 3, freq, 0.0, 0.707, false, false, &active_sr);
+            }
+        }
+        if let Some(pol_p) = dsp.polarity.as_ref() {
+            let pol = tree_i32(&tree_snap, pol_p, 0) != 0;
+            let apf_t = dsp.apf_type.as_ref().map(|p| tree_i32(&tree_snap, p, 11) as u16).unwrap_or(11);
+            if pol || apf_t != 11 {
+                let phase = dsp.apf_phase.as_ref().map(|p| tree_f64(&tree_snap, p, 90.0)).unwrap_or(90.0);
+                let apf_freq = 40.0 * (2.0_f64).powf(phase / 36.0);
+                push_eq_band_to_hw(dev, ch, 0x07, 1, apf_t, apf_freq, 0.0, 0.47, pol, apf_t == 11, &active_sr);
+            }
+        }
+        if dsp_editable {
+            if full_sr_resync {
+                let rec_v = tree_i32(&tree_snap, &dsp.rec_src, 0);
+                if rec_v != 0 {
+                    write_param_to_hardware(dev, ctx, &tree_snap, &dsp.rec_src, &JuceVar::Int(rec_v));
+                    pace_ep0_write();
+                }
+                let ord_v = tree_i32(&tree_snap, &dsp.dsp_order, 0);
+                if ord_v != 0 {
+                    write_param_to_hardware(dev, ctx, &tree_snap, &dsp.dsp_order, &JuceVar::Int(ord_v));
+                    pace_ep0_write();
+                }
+            }
+            let eq_byps = tree_i32(&tree_snap, &dsp.eq_byps, 1);
+            if eq_byps == 0 {
+                for b in 0..4u8 {
+                    let (pt, pf, pg, pq) = &dsp.eq_bands[b as usize];
+                    let ft = tree_i32(&tree_snap, pt, 8) as u16;
+                    let freq = tree_f64(&tree_snap, pf, 1000.0);
+                    let gain = tree_f64(&tree_snap, pg, 0.0);
+                    let q = tree_f64(&tree_snap, pq, 1.0);
+                    push_eq_band_to_hw(dev, ch, 0x0A + b, 4 + b as u32, ft, freq, gain, q, false, false, &active_sr);
+                }
+            }
+            if full_sr_resync {
+                let cb = tree_i32(&tree_snap, &dsp.comp_byps, 1);
+                if cb == 0 {
+                    for cp in &dsp.comp_params {
+                        let cv = tree_f64(&tree_snap, cp, 0.0);
+                        write_param_to_hardware(dev, ctx, &tree_snap, cp, &JuceVar::Double(cv));
+                        pace_ep0_write();
+                    }
+                    write_param_to_hardware(dev, ctx, &tree_snap, &dsp.comp_byps, &JuceVar::Int(0));
+                    pace_ep0_write();
+                }
+            }
+        }
+    }
+    if dsp_editable && full_sr_resync {
+        if let Some((p_dec, p_dmp, p_bln)) = ctx.reverb_paths.clone() {
+            let dec = tree_f64(&tree_snap, &p_dec, 0.6);
+            let dmp = tree_f64(&tree_snap, &p_dmp, 8000.0);
+            let bln = tree_f64(&tree_snap, &p_bln, 0.8);
+            write_param_to_hardware(dev, ctx, &tree_snap, &p_dec, &JuceVar::Double(dec));
+            pace_ep0_write();
+            write_param_to_hardware(dev, ctx, &tree_snap, &p_dmp, &JuceVar::Double(dmp));
+            pace_ep0_write();
+            write_param_to_hardware(dev, ctx, &tree_snap, &p_bln, &JuceVar::Double(bln));
+            pace_ep0_write();
+        }
+    }
+    if full_sr_resync {
+        for rp in ctx.room_eq_paths.clone() {
+            let t = tree_i32(&tree_snap, &rp, 11);
+            if t != 11 {
+                write_param_to_hardware(dev, ctx, &tree_snap, &rp, &JuceVar::Int(t));
+                pace_ep0_write();
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2989,40 +3622,58 @@ fn push_eq_band_to_hw(
     for &sr in rates {
         let pkt = encode_svf_packet(band_idx, sr, ft, freq, gain, q, pol_inv, bypassed);
         let _ = dev.vendor_out(BREQ_FILTER_COEFF, ENT_DSP, 0x1D00 | (ch as u16), &pkt);
+        pace_ep0_write();
     }
 }
 
 /// Write a coalesced batch of parameter changes to hardware, deduplicating compound targets
-/// (MixerChannel Vol/Pan/Mute, EqBand T/F/G/Q, EqBypass, HPF, APF, CompBypass/Blend) so scene
-/// recalls fire each hardware USB transfer at most once.
+/// (MixerChannel Vol/Pan/Mute/Solo, EqBand T/F/G/Q, EqBypass, HPF, APF, CompBypass/Blend,
+/// RoomEqBand, LoopbackRoute, RoomSpkMuteSolo) so scene/session recalls fire each hardware USB
+/// transfer at most once. Returns any corrective updates (e.g. if hardware rejected a sample rate).
 pub fn write_param_batch_to_hardware(
     dev: &TusbDevice<'_>,
     ctx: &mut DirectContext,
     tree: &ValueTreeNode,
     batch: &BTreeMap<Vec<usize>, JuceVar>,
-) {
+) -> Vec<(Vec<usize>, JuceVar)> {
+    let mut corrections: Vec<(Vec<usize>, JuceVar)> = Vec::new();
     let mut done_mixer: HashSet<(u8, u8)> = HashSet::new();
+    let mut done_solo_bus: HashSet<u8> = HashSet::new();
     let mut done_hpf: HashSet<u8> = HashSet::new();
     let mut done_apf: HashSet<u8> = HashSet::new();
     let mut done_eq_byps: HashSet<u8> = HashSet::new();
     let mut done_eq_band: HashSet<(u8, u8)> = HashSet::new();
     let mut done_comp_blend: HashSet<u8> = HashSet::new();
+    let mut done_room_eq: HashSet<(u8, u8)> = HashSet::new();
+    let mut done_loopback = false;
+    let mut done_room_ms = false;
 
-    // Pre-scan EqBypass channels so we don't also redundantly push individual bands for that channel
+    // Pre-scan EqBypass channels and Solo buses so we don't redundantly push individual bands/channels
     for path in batch.keys() {
-        if let Some(HwBinding::EqBypass { ch }) = ctx.path_to_hw.get(path) {
-            done_eq_byps.insert(*ch);
+        match ctx.path_to_hw.get(path) {
+            Some(HwBinding::EqBypass { ch }) => {
+                done_eq_byps.insert(*ch);
+            }
+            Some(HwBinding::MixerChannel { bus, is_solo: true, .. }) => {
+                done_solo_bus.insert(*bus);
+            }
+            _ => {}
         }
     }
     let mut flushed_eq_byps: HashSet<u8> = HashSet::new();
+    let mut flushed_solo_bus: HashSet<u8> = HashSet::new();
 
     for (path, val) in batch {
         let Some(binding) = ctx.path_to_hw.get(path).cloned() else {
             continue;
         };
         match binding {
-            HwBinding::MixerChannel { bus, src } => {
-                if !done_mixer.insert((bus, src)) {
+            HwBinding::MixerChannel { bus, src, is_solo } => {
+                if is_solo {
+                    if !flushed_solo_bus.insert(bus) {
+                        continue;
+                    }
+                } else if done_solo_bus.contains(&bus) || !done_mixer.insert((bus, src)) {
                     continue;
                 }
             }
@@ -3053,10 +3704,52 @@ pub fn write_param_batch_to_hardware(
                     continue;
                 }
             }
+            HwBinding::RoomEqBand { ch, cs, .. } => {
+                if !done_room_eq.insert((ch, cs)) {
+                    continue;
+                }
+            }
+            HwBinding::LoopbackRoute { .. } => {
+                if done_loopback {
+                    continue;
+                }
+                done_loopback = true;
+            }
+            HwBinding::RoomSpkMuteSolo { .. } => {
+                if done_room_ms {
+                    continue;
+                }
+                done_room_ms = true;
+            }
+            HwBinding::SampleRate => {
+                if let Some(sr) = val.as_i64() {
+                    let want = sr as u32;
+                    let ok = dev.set_sample_rate(want).is_ok();
+                    if ok {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        let actual = dev.get_sample_rate().unwrap_or(want);
+                        ctx.sample_rate = actual;
+                        resync_mixer_to_hardware(dev, ctx);
+                        resync_dsp_to_hardware(dev, ctx, true);
+                        if actual != want {
+                            corrections.push((path.clone(), JuceVar::Int(actual as i32)));
+                        }
+                    } else {
+                        let actual = dev.get_sample_rate().unwrap_or(ctx.sample_rate);
+                        ctx.sample_rate = actual;
+                        corrections.push((path.clone(), JuceVar::Int(actual as i32)));
+                    }
+                }
+                continue;
+            }
             _ => {}
         }
         write_param_to_hardware(dev, ctx, tree, path, val);
+        if batch.len() > 1 {
+            pace_ep0_write();
+        }
     }
+    corrections
 }
 
 pub fn write_param_to_hardware(
@@ -3073,11 +3766,11 @@ pub fn write_param_to_hardware(
     match binding {
         HwBinding::SampleRate => {
             if let Some(sr) = value.as_i64() {
-                // Only commit the new rate if the driver accepted it (e.g. 192k can be refused
-                // while clocked from optical); otherwise the poll corrects the UI.
                 if dev.set_sample_rate(sr as u32).is_ok() {
                     ctx.sample_rate = sr as u32;
-                    ctx.sr_guard = ctx.sr_guard.map(|(_, until)| (sr as u32, until));
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    resync_mixer_to_hardware(dev, ctx);
+                    resync_dsp_to_hardware(dev, ctx, true);
                 }
             }
         }
@@ -3139,13 +3832,41 @@ pub fn write_param_to_hardware(
         }
         HwBinding::Hp1Src => {
             if let Some(v) = value.as_i64() {
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0004, &[ui_out_src_to_hw(v as i32, 0, true)]);
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0005, &[ui_out_src_to_hw(v as i32, 1, true)]);
+                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0004, &[ui_out_src_to_hw(v as i32, 4, true)]);
+                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0005, &[ui_out_src_to_hw(v as i32, 5, true)]);
+            }
+        }
+        HwBinding::MainSrc => {
+            if let Some(v) = value.as_i64() {
+                // MonitorControl -> Src uses VM 8: 0=Main Mix (0x27/0x28), 1=Mix A (0x1E/0x1F),
+                // 2=Mix B (0x20/0x21), 3=Virtual Thru 1+2 (0x0A/0x0B) on Main Outputs 1+2.
+                let (c0, c1) = match v as i32 {
+                    0 => (0x27u8, 0x28u8),
+                    1 => (0x1Eu8, 0x1Fu8),
+                    2 => (0x20u8, 0x21u8),
+                    _ => (0x0Au8, 0x0Bu8),
+                };
+                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0000, &[c0]);
+                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0001, &[c1]);
+            }
+        }
+        HwBinding::OutRouterLink {
+            even_ch,
+            even_src_path,
+        } => {
+            if let Some(v) = value.as_i64() {
+                if v != 0 {
+                    let src_val = tree_i32(tree, &even_src_path, 0);
+                    let c_even = ui_out_src_to_hw(src_val, even_ch, false);
+                    let c_odd = ui_out_src_to_hw(src_val, even_ch + 1, false);
+                    let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, even_ch as u16, &[c_even]);
+                    let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, (even_ch + 1) as u16, &[c_odd]);
+                }
             }
         }
         HwBinding::OutputSrc { ch } => {
             if let Some(v) = value.as_i64() {
-                let code = ui_out_src_to_hw(v as i32, ch & 1, false);
+                let code = ui_out_src_to_hw(v as i32, ch, false);
                 let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, ch as u16, &[code]);
             }
         }
@@ -3159,11 +3880,11 @@ pub fn write_param_to_hardware(
                 let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | (ch as u16), &[if v != 0 { 1 } else { 0 }]);
             }
         }
-        HwBinding::LoopbackSrc => {
-            if let Some(v) = value.as_i64() {
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0006, &[ui_lb_src_to_hw(v as i32, 0)]);
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0007, &[ui_lb_src_to_hw(v as i32, 1)]);
-            }
+        HwBinding::LoopbackRoute { src_path, virt_path } => {
+            let src = tree_i32(tree, &src_path, 0);
+            let virt = tree_i32(tree, &virt_path, 0);
+            let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0006, &[ui_lb_src_to_hw(src, virt, 0)]);
+            let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0007, &[ui_lb_src_to_hw(src, virt, 1)]);
         }
         HwBinding::InputGain { ch } => {
             if let Some(db) = value.as_f64() {
@@ -3255,23 +3976,31 @@ pub fn write_param_to_hardware(
                 let _ = dev.vendor_out(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), &bytes);
             }
         }
-        HwBinding::MixerChannel { bus, src } => {
-            if let Some(paths) = ctx.mixer_ch_paths.get(&(bus, src)) {
+        HwBinding::MixerChannel { bus, src, is_solo } => {
+            if is_solo {
+                resync_bus_crosspoints(dev, ctx, tree, bus);
+            } else if let Some(paths) = ctx.mixer_ch_paths.get(&(bus, src)) {
+                let any_solo = ctx
+                    .mixer_ch_paths
+                    .iter()
+                    .any(|(&(b, _), p)| b == bus && tree_i32(tree, &p.solo, 0) != 0);
                 let vol = tree_f64(tree, &paths.vol, -128.0);
                 let pan = tree_i32(tree, &paths.pan, 0);
-                let muted = tree_i32(tree, &paths.mute, 0) != 0;
+                let ch_mute = tree_i32(tree, &paths.mute, 0) != 0;
+                let ch_solo = tree_i32(tree, &paths.solo, 0) != 0;
+                let muted = ch_mute || (any_solo && !ch_solo);
                 let (gl, gr) = vol_pan_to_crosspoints(vol, pan, muted);
                 let cs_l = bus * 2 + 1;
                 let cs_r = bus * 2 + 2;
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl));
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr));
+                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl));
+                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr));
             }
         }
         HwBinding::BusMasterVol { bus } => {
             if let Some(db) = value.as_f64() {
                 let q = db_to_q88(db);
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q);
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
+                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q);
+                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
             }
         }
         HwBinding::ReverbParam { cs, scale } => {
@@ -3330,6 +4059,23 @@ pub fn write_param_to_hardware(
                 };
                 let _ = dev.vendor_out(BREQ_PARAM, ENT_ROOM, 0x0600 | (ch as u16), &raw.to_le_bytes());
             }
+        }
+        HwBinding::RoomSpkMuteSolo {
+            l_mute,
+            l_solo,
+            r_mute,
+            r_solo,
+            spk_sel_path,
+        } => {
+            let lm = tree_i32(tree, &l_mute, 0) != 0;
+            let ls = tree_i32(tree, &l_solo, 0) != 0;
+            let rm = tree_i32(tree, &r_mute, 0) != 0;
+            let rs = tree_i32(tree, &r_solo, 0) != 0;
+            let base_ch: u16 = if tree_i32(tree, &spk_sel_path, 0) != 0 { 2 } else { 0 };
+            let eff_mute_l: u8 = if lm || (rs && !ls) { 1 } else { 0 };
+            let eff_mute_r: u8 = if rm || (ls && !rs) { 1 } else { 0 };
+            let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | base_ch, &[eff_mute_l]);
+            let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | (base_ch + 1), &[eff_mute_r]);
         }
         HwBinding::RoomEqBand {
             ch,
@@ -3404,8 +4150,10 @@ pub fn poll_watched_front_panel(
             }
         }
         for key in prio {
-            let Ok(buf) = dev.vendor_in(BREQ_PARAM, key.entity, ((key.cs as u16) << 8) | (key.ch as u16), 1) else {
-                continue;
+            let buf = match dev.vendor_in(BREQ_PARAM, key.entity, ((key.cs as u16) << 8) | (key.ch as u16), 1) {
+                Ok(b) => b,
+                Err(e) if updates.is_empty() => return Err(e),
+                Err(_) => return Ok(updates),
             };
             let Some(&b) = buf.first() else {
                 continue;
@@ -3420,7 +4168,7 @@ pub fn poll_watched_front_panel(
     }
 
     let total_slots = regs.len() + 2; // +1 sample-rate check, +1 cs=0x0D Fn binding guard
-    let slots_to_poll = if seed_only { regs.len() + 1 } else { 2 };
+    let slots_to_poll = if seed_only { regs.len() + 1 } else { 1 };
 
     for _ in 0..slots_to_poll {
         let slot = if seed_only {
@@ -3436,8 +4184,11 @@ pub fn poll_watched_front_panel(
         if slot < regs.len() {
             let (key, is_q88) = regs[slot];
             let len = if is_q88 { 2 } else { 1 };
-            let Ok(buf) = dev.vendor_in(BREQ_PARAM, key.entity, ((key.cs as u16) << 8) | (key.ch as u16), len) else {
-                continue;
+            let buf = match dev.vendor_in(BREQ_PARAM, key.entity, ((key.cs as u16) << 8) | (key.ch as u16), len) {
+                Ok(b) => b,
+                Err(_) if seed_only => continue,
+                Err(e) if updates.is_empty() => return Err(e),
+                Err(_) => break,
             };
             if buf.len() < len as usize {
                 continue;
@@ -3463,11 +4214,11 @@ pub fn poll_watched_front_panel(
             // Also detect external sample rate changes (e.g. DAW / Windows Sound Settings)
             if let Some(live_sr) = dev.get_sample_rate() {
                 if live_sr > 0 && live_sr != ctx.sample_rate {
-                    if sr_guard_reassert(dev, ctx, live_sr) {
-                        continue;
-                    }
                     ctx.sample_rate = live_sr;
                     if !seed_only {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        resync_mixer_to_hardware(dev, ctx);
+                        resync_dsp_to_hardware(dev, ctx, true);
                         if let Some(sr_path) = ctx.hw_to_path.get(&HwRegKey { entity: ENT_SYSTEM, cs: 0x02, ch: 0 }) {
                             updates.push((sr_path.clone(), JuceVar::Int(live_sr as i32)));
                         }
@@ -3496,13 +4247,14 @@ pub fn poll_hardware_events(
     ctx: &mut DirectContext,
 ) -> Result<Vec<(Vec<usize>, JuceVar)>, u32> {
     let mut updates = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..4 {
         let ev = match dev.vendor_in(BREQ_EVENT_POLL, ENT_SYSTEM, 0x0000, 4) {
             Ok(ev) => ev,
             // Events already pulled off the hardware FIFO must not be discarded on a later NAK
             Err(e) if updates.is_empty() => return Err(e),
             Err(_) => break,
         };
+        pace_ep0_read();
         if ev.len() < 4 || (ev[0] == 0xFF && ev[3] == 0xFF) {
             break;
         }
@@ -3510,10 +4262,10 @@ pub fn poll_hardware_events(
         let ch = ev[1];
         let entity = ev[3];
         let key = HwRegKey { entity, cs, ch };
-        let Some(path) = ctx.hw_to_path.get(&key) else {
+        let Some(path) = ctx.hw_to_path.get(&key).cloned() else {
             continue;
         };
-        let binding = ctx.path_to_hw.get(path);
+        let binding = ctx.path_to_hw.get(&path).cloned();
         let new_val = match binding {
             Some(
                 HwBinding::MonitorVol
@@ -3550,16 +4302,12 @@ pub fn poll_hardware_events(
                             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     })
                     .unwrap_or(ctx.sample_rate);
-                if live_sr != ctx.sample_rate {
-                    if let Some((want, until)) = ctx.sr_guard {
-                        if std::time::Instant::now() < until && live_sr != want {
-                            let _ = dev.set_sample_rate(want);
-                            ctx.sample_rate = want;
-                            continue;
-                        }
-                    }
+                if live_sr > 0 && live_sr != ctx.sample_rate {
+                    ctx.sample_rate = live_sr;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    resync_mixer_to_hardware(dev, ctx);
+                    resync_dsp_to_hardware(dev, ctx, true);
                 }
-                ctx.sample_rate = live_sr;
                 JuceVar::Int(live_sr as i32)
             }
             Some(HwBinding::DspOrder { .. }) => {
@@ -3582,7 +4330,11 @@ pub fn poll_hardware_events(
                 else {
                     continue;
                 };
-                let v = raw as i32;
+                let v = if entity == ENT_INPUTS && cs == 0x04 {
+                    sanitize_orbit_raw(raw)
+                } else {
+                    raw as i32
+                };
                 let prev = ctx.last_watched.insert(key, v);
                 if prev == Some(v) {
                     continue;
@@ -3593,24 +4345,6 @@ pub fn poll_hardware_events(
         updates.push((path.clone(), new_val));
     }
     Ok(updates)
-}
-
-/// During the post-connect grace window, re-apply the user's saved sample rate if the OS audio
-/// stack changed it while re-enumerating the device. Returns `true` if the change was suppressed.
-fn sr_guard_reassert(dev: &TusbDevice<'_>, ctx: &mut DirectContext, live_sr: u32) -> bool {
-    let Some((want, until)) = ctx.sr_guard else {
-        return false;
-    };
-    if std::time::Instant::now() >= until {
-        ctx.sr_guard = None;
-        return false;
-    }
-    if live_sr != want {
-        let _ = dev.set_sample_rate(want);
-        ctx.sample_rate = want;
-        return true;
-    }
-    false
 }
 
 /// After a USB hot-plug (the iD MK3 power-cycles and reboots into its flash Boot State), collect
@@ -3686,13 +4420,23 @@ pub fn set_dsp_editable_for_sr(root: &mut ValueTreeNode, sr: u32) -> Vec<Vec<usi
         }
     }
 
-    fn walk(node: &mut ValueTreeNode, path: &mut Vec<usize>, editable: bool, out: &mut Vec<Vec<usize>>) {
+    fn walk(
+        node: &mut ValueTreeNode,
+        path: &mut Vec<usize>,
+        in_inputs_or_mixer: bool,
+        editable: bool,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if node.tag == "RoomCorrection" {
+            return;
+        }
+        let next_scope = in_inputs_or_mixer || matches!(node.tag.as_str(), "Inputs" | "Mixer");
         match node.tag.as_str() {
-            "EQ" | "Compressor" => {
+            "EQ" | "Compressor" if next_scope => {
                 mark_subtree(node, path, editable, out);
                 return;
             }
-            "param" => {
+            "param" if next_scope => {
                 if let Some(JuceVar::String(nm)) = node.props.get("name") {
                     if matches!(nm.as_str(), "DspOrder" | "RecSrc" | "Decay" | "Damping" | "Blend") {
                         let prev = match node.props.get("editable") {
@@ -3711,26 +4455,26 @@ pub fn set_dsp_editable_for_sr(root: &mut ValueTreeNode, sr: u32) -> Vec<Vec<usi
         }
         for i in 0..node.children.len() {
             path.push(i);
-            walk(&mut node.children[i], path, editable, out);
+            walk(&mut node.children[i], path, next_scope, editable, out);
             path.pop();
         }
     }
 
     let mut path = Vec::new();
-    walk(root, &mut path, editable, &mut changed);
+    walk(root, &mut path, false, editable, &mut changed);
     changed
 }
 
 /// Commit the iD2's current live DSP/mixer/preamp/routing/monitor state into onboard flash memory
 /// (`bmReq=0x41, bReq=5, wIndex=0, wValue=5, data=[0]`).
 pub fn save_boot_state(dev: &TusbDevice<'_>) -> Result<(), u32> {
-    dev.vendor_out(BREQ_SYS_CMD, ENT_SYSTEM, SYS_CMD_SAVE_BOOT_STATE, &[0])
+    dev.vendor_out_with_timeout(BREQ_SYS_CMD, ENT_SYSTEM, SYS_CMD_SAVE_BOOT_STATE, &[0], 1500)
 }
 
 /// Reload the saved Boot State from the iD2's onboard flash memory into live DSP RAM
 /// (`bmReq=0x41, bReq=5, wIndex=0, wValue=6, data=[0]`).
 pub fn load_boot_state(dev: &TusbDevice<'_>) -> Result<(), u32> {
-    dev.vendor_out(BREQ_SYS_CMD, ENT_SYSTEM, SYS_CMD_LOAD_BOOT_STATE, &[0])
+    dev.vendor_out_with_timeout(BREQ_SYS_CMD, ENT_SYSTEM, SYS_CMD_LOAD_BOOT_STATE, &[0], 1500)
 }
 
 /// Poll all 4 live hardware meter blocks (`bReq=4`, `wVal=0..3`) and return a standard `MeterFrame`,
@@ -3746,8 +4490,11 @@ pub fn poll_hardware_meters(
     let total_sources = total_inputs + 8; // inputs + 6 host + 2 reverb
 
     let b0 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0000, (total_sources * 2) as u16)?;
+    pace_ep0_read();
     let b1 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0001, 16)?;
+    pace_ep0_read();
     let b2 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0002, 12)?;
+    pace_ep0_read();
     let b3 = dev.vendor_in(BREQ_METERS, ENT_SYSTEM, 0x0003, (total_inputs * 2).max(2) as u16)?;
 
     let parse_dbfs = |raw: &[u8]| -> Vec<f64> {
@@ -4009,5 +4756,83 @@ mod tests {
         }
         let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, 0x0E00, &[orig_0e]);
         println!("Done (restored).");
+    }
+
+    #[test]
+    fn virtual_thru_routes_distinct_computer_pairs_per_output() {
+        // OUT 1+2 -> 0x0A, 0x0B (Comp Out 1+2)
+        assert_eq!(ui_out_src_to_hw(4, 0, false), 0x0A);
+        assert_eq!(ui_out_src_to_hw(4, 1, false), 0x0B);
+        // OUT 3+4 -> 0x0C, 0x0D (Comp Out 3+4)
+        assert_eq!(ui_out_src_to_hw(4, 2, false), 0x0C);
+        assert_eq!(ui_out_src_to_hw(4, 3, false), 0x0D);
+        // HP1 (ch 4,5) -> 0x0E, 0x0F (Comp Out 5+6)
+        assert_eq!(ui_out_src_to_hw(3, 4, true), 0x0E);
+        assert_eq!(ui_out_src_to_hw(3, 5, true), 0x0F);
+        // Standard Main/Mix buses still map L/R cleanly across pairs
+        assert_eq!(ui_out_src_to_hw(0, 2, false), 0x27);
+        assert_eq!(ui_out_src_to_hw(0, 3, false), 0x28);
+        assert_eq!(ui_out_src_to_hw(2, 4, true), 0x20);
+        assert_eq!(ui_out_src_to_hw(2, 5, true), 0x21);
+    }
+
+    #[test]
+    fn hotplug_restore_never_restores_48v_and_honors_skip_paths() {
+        let mk_tree = |p48: i32, gain: f64, main_vol: f64| {
+            node(
+                "Node",
+                vec![],
+                vec![node(
+                    "State",
+                    vec![],
+                    vec![
+                        param_int("48V", p48, None, true),
+                        param_f64("G", gain, None, true),
+                        param_f64("Vol", main_vol, None, true),
+                    ],
+                )],
+            )
+        };
+        let fresh_hw = mk_tree(0, 0.0, -35.0);
+        let prev_session = mk_tree(1, 32.5, -14.0);
+        // Skip MainVol ([0, 2]) when vol_recall == 0
+        let cmds = collect_hotplug_restore(&fresh_hw, &prev_session, &[vec![0, 2]]);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, vec![0, 1]);
+        assert_eq!(cmds[0].1, JuceVar::Double(32.5));
+    }
+
+    #[test]
+    fn set_dsp_editable_leaves_room_correction_eq_untouched() {
+        let mut root = node(
+            "Node",
+            vec![],
+            vec![node(
+                "State",
+                vec![],
+                vec![
+                    node(
+                        "Inputs",
+                        vec![],
+                        vec![node("EQ", vec![], vec![param_f64("G", 3.0, None, true)])],
+                    ),
+                    node(
+                        "MonitorControl",
+                        vec![],
+                        vec![node(
+                            "RoomCorrection",
+                            vec![],
+                            vec![node("EQ", vec![], vec![param_f64("G", -2.0, None, true)])],
+                        )],
+                    ),
+                ],
+            )],
+        );
+        let changed = set_dsp_editable_for_sr(&mut root, 192_000);
+        assert_eq!(changed, vec![vec![0, 0, 0, 0]]);
+        let in_eq = root.get_path(&[0, 0, 0, 0]).unwrap();
+        let rc_eq = root.get_path(&[0, 1, 0, 0, 0]).unwrap();
+        assert_eq!(in_eq.props.get("editable"), Some(&JuceVar::Bool(false)));
+        assert_eq!(rc_eq.props.get("editable"), Some(&JuceVar::Bool(true)));
     }
 }

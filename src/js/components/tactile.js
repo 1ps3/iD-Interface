@@ -11,6 +11,7 @@ const SPOTLIGHT_SEL = [
   ".mon-btn",
   ".ms-btn",
   ".link-pill",
+  ".pan-link-pill",
   ".tone-btn",
   ".orbit-btn",
   ".icon-btn",
@@ -23,6 +24,16 @@ const SPOTLIGHT_SEL = [
   ".seg-btn",
   ".scene-slot-btn",
   ".scene-save-btn",
+  ".hw-mem-btn",
+  ".ab-btn",
+  ".dsp-preset-action-btn",
+  ".dsp-del-btn",
+  ".eq-flat-btn",
+  ".insp-rev-pwr",
+  ".mute-btn",
+  ".solo-btn",
+  ".rt-spk-node",
+  ".set-btn",
   ".lb-src-btn",
   ".rt-profile-card",
   ".rt-profile-save-btn",
@@ -31,19 +42,37 @@ const SPOTLIGHT_SEL = [
   ".theme-opt-tile",
   ".custom-select-opt",
   ".tray-menu-item",
+  ".ui-tray-item",
+  ".ui-btn",
+  ".ui-tile",
   ".hw-btn",
   ".mixer-pair:not(.is-stereo) .clickable-head",
   ".mixer-pair.is-stereo .pair-head-row:has([data-inspect-ch])",
   ".am-peak-pill",
 ].join(", ");
 
-const CLICK_FLASH_SEL = `${SPOTLIGHT_SEL}, .switch-toggle, .rm-dot, .dock-select`;
+const CLICK_FLASH_SEL = `${SPOTLIGHT_SEL}, .rm-dot, .dock-select`;
 const PILL_GROUP_SEL = ".top-nav-tabs, .bus-tabs, .seg-group, .dsp-ch-tabs";
-const PILL_ITEM_SEL = ":scope > .nav-item.active, :scope > .bus-tab.active, :scope > .seg-btn.active";
+const PILL_ITEM_SEL = [
+  ":scope > .nav-item.active",
+  ':scope > .nav-item[aria-pressed="true"]',
+  ':scope > .nav-item[aria-selected="true"]',
+  ":scope > .bus-tab.active",
+  ':scope > .bus-tab[aria-pressed="true"]',
+  ':scope > .bus-tab[aria-selected="true"]',
+  ":scope > .seg-btn.active",
+  ':scope > .seg-btn[aria-pressed="true"]',
+  ':scope > .seg-btn[aria-selected="true"]',
+].join(", ");
+const PILL_FLIP_WINDOW_MS = 450;
+const lastPillRects = new Map();
+const groupSizeCache = new WeakMap();
 
 let microReady = false;
 let pillsReady = false;
 let fillRaf = 0;
+let lastPointerX = null;
+let lastPointerY = null;
 
 function isLiquidGlass() {
   return document.documentElement.dataset.theme === "liquidglass";
@@ -130,37 +159,120 @@ function pulseReadoutLive(slider, holdMs = 260) {
   }
 }
 
+function getPillGroupKey(group) {
+  if (!group) return null;
+  if (group.id) return `id:${group.id}`;
+  if (group.dataset?.pillKey) return `key:${group.dataset.pillKey}`;
+  const items = Array.from(group.querySelectorAll(":scope > .nav-item, :scope > .bus-tab, :scope > .seg-btn"));
+  if (!items.length) return null;
+  const labels = items.map((el) => (el.textContent || "").trim()).join("|");
+  const owner = group.closest("[id]")?.id || group.closest(".settings-card-row, .settings-col, .dsp-panel, .topbar")?.className || "root";
+  return `auto:${owner}::${labels}`;
+}
+
+function measurePillItem(group, active) {
+  const gRect = group.getBoundingClientRect();
+  const aRect = active.getBoundingClientRect();
+  if (aRect.width <= 0 || gRect.width <= 0) return null;
+  return {
+    left: Number((aRect.left - gRect.left - (group.clientLeft || 0)).toFixed(2)),
+    top: Number((aRect.top - gRect.top - (group.clientTop || 0)).toFixed(2)),
+    width: Number(aRect.width.toFixed(2)),
+    height: Number(aRect.height.toFixed(2)),
+  };
+}
+
+function recordPillRect(group) {
+  if (!group || !group.isConnected) return null;
+  const active = group.querySelector(PILL_ITEM_SEL);
+  if (!active) return null;
+  const geom = measurePillItem(group, active);
+  if (!geom) return null;
+  const key = getPillGroupKey(group);
+  const rect = {
+    ...geom,
+    ts: performance.now(),
+  };
+  if (key) {
+    lastPillRects.set(key, rect);
+    if (lastPillRects.size > 64) {
+      const oldestKey = lastPillRects.keys().next().value;
+      if (oldestKey !== undefined) lastPillRects.delete(oldestKey);
+    }
+  }
+  return rect;
+}
+
 export function syncSlidingPill(group, instant = false) {
   if (!group || !group.isConnected) return;
   let pill = group.querySelector(":scope > .ui-seg-pill");
+  let newlyCreated = false;
   if (!pill) {
     pill = document.createElement("span");
     pill.className = "ui-seg-pill";
     pill.setAttribute("aria-hidden", "true");
     group.insertBefore(pill, group.firstChild);
     group.dataset.hasPill = "true";
-    instant = true;
+    newlyCreated = true;
   }
   const active = group.querySelector(PILL_ITEM_SEL);
-  if (!active || active.offsetWidth <= 0) {
+  const geom = active ? measurePillItem(group, active) : null;
+  if (!geom) {
     pill.style.opacity = "0";
     return;
   }
-  if (instant) {
+
+  const { left: nextLeft, top: nextTop, width: nextWidth, height: nextHeight } = geom;
+  const key = getPillGroupKey(group);
+
+  const prev = newlyCreated && key ? lastPillRects.get(key) : null;
+  const canFlip =
+    Boolean(prev) &&
+    performance.now() - prev.ts <= PILL_FLIP_WINDOW_MS &&
+    (Math.abs(prev.left - nextLeft) > 0.75 ||
+      Math.abs(prev.top - nextTop) > 0.75 ||
+      Math.abs(prev.width - nextWidth) > 0.75);
+
+  if (canFlip) {
     pill.style.transition = "none";
-  }
-  pill.style.width = `${active.offsetWidth}px`;
-  pill.style.height = `${active.offsetHeight}px`;
-  pill.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
-  pill.style.opacity = "1";
-  if (instant) {
+    pill.style.width = `${prev.width}px`;
+    pill.style.height = `${prev.height}px`;
+    pill.style.transform = `translate3d(${prev.left}px, ${prev.top}px, 0)`;
+    pill.style.opacity = "1";
     void pill.offsetWidth;
     pill.style.transition = "";
+    pill.style.width = `${nextWidth}px`;
+    pill.style.height = `${nextHeight}px`;
+    pill.style.transform = `translate3d(${nextLeft}px, ${nextTop}px, 0)`;
+    group._uiFlipUntil = performance.now() + 260;
+  } else {
+    const snap = instant || newlyCreated || pill.style.opacity === "0";
+    if (snap) {
+      pill.style.transition = "none";
+    }
+    pill.style.width = `${nextWidth}px`;
+    pill.style.height = `${nextHeight}px`;
+    pill.style.transform = `translate3d(${nextLeft}px, ${nextTop}px, 0)`;
+    pill.style.opacity = "1";
+    if (snap) {
+      void pill.offsetWidth;
+      pill.style.transition = "";
+    }
+  }
+
+  if (key) {
+    lastPillRects.set(key, {
+      left: nextLeft,
+      top: nextTop,
+      width: nextWidth,
+      height: nextHeight,
+      ts: performance.now(),
+    });
   }
 }
 
-export function syncAllSlidingPills(instant = true) {
-  document.querySelectorAll(PILL_GROUP_SEL).forEach((g) => syncSlidingPill(g, instant));
+export function syncAllSlidingPills(instant = true, root = document) {
+  root?.querySelectorAll?.(PILL_GROUP_SEL).forEach((g) => syncSlidingPill(g, instant));
 }
 
 export function initSlidingPills() {
@@ -172,7 +284,16 @@ export function initSlidingPills() {
     typeof ResizeObserver !== "undefined"
       ? new ResizeObserver((entries) => {
           for (const entry of entries) {
-            syncSlidingPill(entry.target, true);
+            const g = entry.target;
+            const prevSize = groupSizeCache.get(g);
+            const w = Math.round(entry.contentRect.width);
+            const h = Math.round(entry.contentRect.height);
+            groupSizeCache.set(g, { w, h });
+            if (w <= 0 || h <= 0) continue;
+            const wasHidden = !prevSize || prevSize.w <= 0 || prevSize.h <= 0;
+            if (!wasHidden && prevSize.w === w && prevSize.h === h) continue;
+            if (!wasHidden && g._uiFlipUntil && performance.now() < g._uiFlipUntil) continue;
+            syncSlidingPill(g, true);
           }
         })
       : null;
@@ -180,16 +301,31 @@ export function initSlidingPills() {
   const wireGroup = (group) => {
     if (!group || observed.has(group)) return;
     observed.add(group);
-    syncSlidingPill(group, true);
+    syncSlidingPill(group, false);
     resizeObs?.observe(group);
   };
 
-  document.querySelectorAll(PILL_GROUP_SEL).forEach(wireGroup);
+  document.querySelectorAll(PILL_GROUP_SEL).forEach((g) => {
+    observed.add(g);
+    syncSlidingPill(g, true);
+    resizeObs?.observe(g);
+  });
+
+  const snapshotBeforeInteract = () => {
+    document.querySelectorAll(PILL_GROUP_SEL).forEach(recordPillRect);
+  };
+  document.addEventListener("pointerdown", snapshotBeforeInteract, true);
+  document.addEventListener("click", snapshotBeforeInteract, true);
 
   if (typeof MutationObserver !== "undefined" && document.body) {
     const mutObs = new MutationObserver((muts) => {
       for (const m of muts) {
-        if (m.type === "attributes" && m.attributeName === "class") {
+        if (
+          m.type === "attributes" &&
+          (m.attributeName === "class" ||
+            m.attributeName === "aria-pressed" ||
+            m.attributeName === "aria-selected")
+        ) {
           const parent = m.target?.parentElement;
           if (parent?.matches?.(PILL_GROUP_SEL)) {
             syncSlidingPill(parent, false);
@@ -201,7 +337,7 @@ export function initSlidingPills() {
             else node.querySelectorAll?.(PILL_GROUP_SEL).forEach(wireGroup);
           }
           if (m.target?.matches?.(PILL_GROUP_SEL)) {
-            syncSlidingPill(m.target, true);
+            syncSlidingPill(m.target, false);
           }
         }
       }
@@ -210,7 +346,7 @@ export function initSlidingPills() {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["class"],
+      attributeFilter: ["class", "aria-pressed", "aria-selected"],
     });
   }
 
@@ -264,6 +400,8 @@ export function initStudioTactile() {
   document.addEventListener(
     "pointermove",
     (e) => {
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
       if (isLiquidGlass()) return;
       const el = e.target?.closest?.(SPOTLIGHT_SEL);
       if (!el || el.disabled) return;
@@ -289,10 +427,23 @@ export function initStudioTactile() {
   document.addEventListener(
     "click",
     (e) => {
+      if (e.clientX || e.clientY) {
+        lastPointerX = e.clientX;
+        lastPointerY = e.clientY;
+      }
       if (isLiquidGlass()) return;
       const el = e.target?.closest?.(CLICK_FLASH_SEL);
       if (!el || el.disabled || el.classList.contains("no-flash")) return;
       triggerClickPulse(el, e.clientX, e.clientY);
+      requestAnimationFrame(() => {
+        if (lastPointerX == null || lastPointerY == null || isLiquidGlass()) return;
+        const under = document.elementFromPoint(lastPointerX, lastPointerY)?.closest?.(SPOTLIGHT_SEL);
+        if (under && !under.disabled) {
+          const rect = under.getBoundingClientRect();
+          under.style.setProperty("--mx", `${(lastPointerX - rect.left).toFixed(1)}px`);
+          under.style.setProperty("--my", `${(lastPointerY - rect.top).toFixed(1)}px`);
+        }
+      });
     },
     true
   );
@@ -323,4 +474,234 @@ export function initStudioTactile() {
 
   window.addEventListener("pointerup", endSliderDrag, true);
   window.addEventListener("pointercancel", endSliderDrag, true);
+}
+
+/**
+ * Sustained width-locked confirmation flash for primary actions (Save, Apply, Copy, Reset).
+ */
+export function flashButton(el, { tone = "ok", label = null, duration = 1100 } = {}) {
+  if (!el) return;
+  clearTimeout(el._uiSustainedFlashTimer);
+
+  const toneClass =
+    tone === "warn" ? "is-flash-warn" : tone === "danger" ? "is-flash-danger" : "is-flash-ok";
+
+  el.classList.remove("is-flash-ok", "is-flash-warn", "is-flash-danger");
+  el.classList.add(toneClass);
+  if (!isLiquidGlass()) {
+    triggerClickPulse(el, 0, 0);
+  }
+
+  if (label != null) {
+    if (!el._uiFlashOrig) {
+      el._uiFlashOrig = {
+        text: el.textContent,
+        minWidth: el.style.minWidth,
+      };
+      const w = Math.ceil(el.getBoundingClientRect().width);
+      if (w > 0) el.style.minWidth = `${w}px`;
+    }
+    el.textContent = String(label);
+  }
+
+  if (duration > 0) {
+    el._uiSustainedFlashTimer = setTimeout(() => {
+      el.classList.remove("is-flash-ok", "is-flash-warn", "is-flash-danger");
+      if (el._uiFlashOrig) {
+        el.textContent = el._uiFlashOrig.text;
+        el.style.minWidth = el._uiFlashOrig.minWidth;
+        el._uiFlashOrig = null;
+      }
+    }, duration);
+  }
+}
+
+/**
+ * Run an async button action with width-locked pending → confirmed/error feedback.
+ */
+export async function runButtonAction(
+  btn,
+  actionFn,
+  {
+    pendingLabel = "SAVING…",
+    okLabel = "SAVED ✓",
+    errLabel = "FAILED",
+    okTone = "ok",
+    errTone = "danger",
+    duration = 1400,
+    statusEl = null,
+    statusPending = null,
+    statusOk = null,
+    statusErr = null,
+  } = {}
+) {
+  if (!btn || btn.disabled) return { ok: false, skipped: true };
+  clearTimeout(btn._uiSustainedFlashTimer);
+
+  if (!btn._uiFlashOrig) {
+    btn._uiFlashOrig = {
+      text: btn.textContent,
+      minWidth: btn.style.minWidth,
+    };
+    const w = Math.ceil(btn.getBoundingClientRect().width);
+    if (w > 0) btn.style.minWidth = `${w}px`;
+  }
+
+  btn.disabled = true;
+  btn.classList.remove("is-flash-ok", "is-flash-warn", "is-flash-danger");
+  btn.textContent = pendingLabel;
+  if (statusEl && statusPending != null) statusEl.textContent = statusPending;
+
+  try {
+    const value = await actionFn?.();
+    btn.disabled = false;
+    if (statusEl && statusOk != null) statusEl.textContent = statusOk;
+    flashButton(btn, { tone: okTone, label: okLabel, duration });
+    return { ok: true, value };
+  } catch (error) {
+    btn.disabled = false;
+    if (statusEl && statusErr != null) {
+      statusEl.textContent = typeof statusErr === "function" ? statusErr(error) : statusErr;
+    }
+    flashButton(btn, { tone: errTone, label: errLabel, duration });
+    return { ok: false, error };
+  }
+}
+
+/**
+ * Wire a Settings "Software Updates" button with Design System v2's standard lifecycle:
+ *   CHECK → CHECKING… → emerald green LATEST ✓ (auto-restores to CHECK)
+ *                     → or UPDATE → UPDATING… (safe browser-fallback recovery)
+ */
+export function wireUpdateCheckButton(
+  btn,
+  {
+    checkFn,
+    onUpdateFn = null,
+    statusEl = null,
+    currentVersion = "",
+    initialResult = null,
+    onResult = null,
+    idleLabel = "CHECK",
+    checkingLabel = "CHECKING…",
+    latestLabel = "LATEST ✓",
+    updateLabel = "UPDATE",
+    updatingLabel = "UPDATING…",
+    confirmDuration = 2200,
+  } = {}
+) {
+  if (!btn) return { reset() {}, getLastResult: () => null };
+
+  let lastResult = initialResult;
+  let restoreTimer = null;
+  const origMinWidth = btn.style.minWidth;
+
+  const lockWidth = () => {
+    const w = Math.ceil(btn.getBoundingClientRect().width);
+    if (w > 0) btn.style.minWidth = `${Math.max(w, 74)}px`;
+  };
+
+  if (lastResult?.status === "available") {
+    btn.textContent = updateLabel;
+    btn.classList.add("is-flash-ok");
+  }
+
+  const reset = () => {
+    clearTimeout(restoreTimer);
+    clearTimeout(btn._uiSustainedFlashTimer);
+    btn.disabled = false;
+    btn.classList.remove("is-flash-ok", "is-flash-warn", "is-flash-danger", "is-confirmed", "is-pulsing");
+    btn.textContent = idleLabel;
+    btn.style.minWidth = origMinWidth;
+    btn._uiFlashOrig = null;
+    lastResult = null;
+  };
+
+  btn.addEventListener("click", async () => {
+    if (btn.disabled) return;
+    clearTimeout(restoreTimer);
+    clearTimeout(btn._uiSustainedFlashTimer);
+
+    if (lastResult?.status === "available" && onUpdateFn) {
+      lockWidth();
+      btn.disabled = true;
+      btn.textContent = updatingLabel;
+      if (statusEl && lastResult.latestVersion) {
+        statusEl.textContent = `Downloading v${lastResult.latestVersion} & restarting…`;
+      }
+      const restoreUpdateReady = (openedBrowser = false) => {
+        clearTimeout(restoreTimer);
+        btn.disabled = false;
+        btn.textContent = updateLabel;
+        btn.classList.add("is-flash-ok");
+        if (openedBrowser && statusEl && lastResult.latestVersion) {
+          statusEl.textContent = `Opened v${lastResult.latestVersion} download page in browser`;
+        }
+      };
+      try {
+        const outcome = await onUpdateFn(lastResult);
+        if (outcome === "browser") {
+          restoreUpdateReady(true);
+        } else {
+          restoreTimer = setTimeout(() => restoreUpdateReady(false), 3500);
+        }
+      } catch {
+        restoreUpdateReady(true);
+      }
+      return;
+    }
+
+    lockWidth();
+    btn.disabled = true;
+    btn.classList.remove("is-flash-ok", "is-flash-warn", "is-flash-danger", "is-confirmed", "is-pulsing");
+    btn.textContent = checkingLabel;
+    if (statusEl) {
+      const ver = typeof currentVersion === "function" ? currentVersion() : currentVersion;
+      statusEl.textContent = ver
+        ? `Checking releases (current v${ver})…`
+        : "Checking for updates…";
+    }
+
+    let res;
+    try {
+      res = (await checkFn?.()) || { status: "error", message: "Update check failed" };
+    } catch {
+      res = { status: "error", message: "Offline or unable to reach update server" };
+    }
+
+    lastResult = res;
+    onResult?.(res);
+    btn.disabled = false;
+    if (statusEl && res.message) statusEl.textContent = res.message;
+
+    if (res.status === "available") {
+      btn.textContent = updateLabel;
+      btn.classList.add("is-flash-ok");
+      if (!isLiquidGlass()) triggerClickPulse(btn, 0, 0);
+    } else if (res.status === "up_to_date") {
+      btn.textContent = latestLabel;
+      btn.classList.add("is-flash-ok");
+      if (!isLiquidGlass()) triggerClickPulse(btn, 0, 0);
+      restoreTimer = setTimeout(() => {
+        btn.classList.remove("is-flash-ok");
+        btn.textContent = idleLabel;
+        btn.style.minWidth = origMinWidth;
+      }, confirmDuration);
+    } else {
+      const isUnconf = res.status === "unconfigured";
+      btn.textContent = isUnconf ? "NO REPO" : "OFFLINE";
+      btn.classList.add(isUnconf ? "is-flash-warn" : "is-flash-danger");
+      if (!isLiquidGlass()) triggerClickPulse(btn, 0, 0);
+      restoreTimer = setTimeout(() => {
+        btn.classList.remove("is-flash-warn", "is-flash-danger");
+        btn.textContent = idleLabel;
+        btn.style.minWidth = origMinWidth;
+      }, confirmDuration);
+    }
+  });
+
+  return {
+    reset,
+    getLastResult: () => lastResult,
+  };
 }

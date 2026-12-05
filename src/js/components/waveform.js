@@ -10,6 +10,10 @@ let rafId = null;
 let lastTick = performance.now();
 
 function tickAllWaves(now) {
+  if (document.hidden) {
+    rafId = null;
+    return;
+  }
   const dt = Math.min(0.1, Math.max(0.001, (now - lastTick) / 1000));
   lastTick = now;
 
@@ -29,11 +33,17 @@ function tickAllWaves(now) {
 }
 
 function ensureWaveRaf() {
-  if (rafId == null) {
+  if (rafId == null && !document.hidden) {
     lastTick = performance.now();
     rafId = requestAnimationFrame(tickAllWaves);
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activeWaves.size > 0) {
+    ensureWaveRaf();
+  }
+});
 
 export function createMixWaveform(container, opts = {}) {
   const faded = opts.faded ?? false;
@@ -68,16 +78,17 @@ export function createMixWaveform(container, opts = {}) {
 
     const padTop = Math.max(2, Math.round(2 * dpr));
     const usableH = Math.max(2, ch - padTop);
-    const stepX = cw / (maxSamples - 1);
+    const stepX = cw / Math.max(1, maxSamples - 1);
 
     // Theme-aware vertical level gradient
     const theme = document.documentElement.dataset.theme || "obsidian";
+    const isLight = document.documentElement.dataset.lightUi === "true";
     const fillAlpha = faded ? 0.28 : 0.42;
     const lineAlpha = faded ? 0.52 : 0.78;
 
     const fillGrad = ctx.createLinearGradient(0, ch, 0, padTop);
     const strokeGrad = ctx.createLinearGradient(0, ch, 0, padTop);
-    if (theme === "mono") {
+    if (theme === "mono" && !isLight) {
       fillGrad.addColorStop(0.0, `rgba(180, 182, 192, ${fillAlpha * 0.55})`);
       fillGrad.addColorStop(1.0, `rgba(245, 245, 250, ${fillAlpha + 0.06})`);
       strokeGrad.addColorStop(0.0, `rgba(210, 212, 220, ${lineAlpha})`);
@@ -109,7 +120,7 @@ export function createMixWaveform(container, opts = {}) {
       fillGrad.addColorStop(1.0, `rgba(125, 211, 252, ${fillAlpha + 0.08})`);
       strokeGrad.addColorStop(0.0, `rgba(56, 189, 248, ${lineAlpha})`);
       strokeGrad.addColorStop(1.0, `rgba(186, 230, 253, ${lineAlpha})`);
-    } else if (theme === "daylight") {
+    } else if (isLight) {
       fillGrad.addColorStop(0.0, `rgba(13, 148, 136, ${fillAlpha * 0.85})`);
       fillGrad.addColorStop(0.45, `rgba(22, 163, 74, ${fillAlpha * 0.9})`);
       fillGrad.addColorStop(0.76, `rgba(217, 119, 6, ${fillAlpha})`);
@@ -132,7 +143,7 @@ export function createMixWaveform(container, opts = {}) {
     }
 
     // Subtle baseline floor
-    ctx.fillStyle = theme === "daylight" ? "rgba(21, 23, 29, 0.08)" : "rgba(255, 255, 255, 0.04)";
+    ctx.fillStyle = isLight ? "rgba(21, 23, 29, 0.08)" : "rgba(255, 255, 255, 0.04)";
     ctx.fillRect(0, ch - Math.max(1, Math.round(dpr)), cw, Math.max(1, Math.round(dpr)));
 
     // Build smooth silhouette path oldest (left) -> newest (right)
@@ -203,7 +214,9 @@ export function createMixWaveform(container, opts = {}) {
         head = (head + 1) % maxSamples;
         heldPeakDb = targetDb;
       }
-      draw();
+      if (canvas.offsetParent !== null) {
+        draw();
+      }
     },
     destroy() {
       activeWaves.delete(instance);
