@@ -130,7 +130,7 @@ static void *scan_usb_class(const char *class_name, char *out_name, int out_name
                     CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID182),
                     (LPVOID *)&dev
                 );
-                (*plug)->Release(plug);
+                IODestroyPlugInInterface(plug);
                 if (res == 0 && dev) {
                     char prod[128];
                     cf_prop_to_cstr(service, CFSTR("USB Product Name"), prod, sizeof(prod));
@@ -222,7 +222,8 @@ int macos_usb_vendor_out(
     uint8_t entity,
     uint16_t w_value,
     const uint8_t *buf,
-    uint16_t len
+    uint16_t len,
+    uint32_t timeout_ms
 ) {
     if (!handle) return -1;
     IOUSBDeviceInterface182 **dev = (IOUSBDeviceInterface182 **)handle;
@@ -234,8 +235,9 @@ int macos_usb_vendor_out(
     req.wIndex = (uint16_t)(((uint16_t)entity) << 8);
     req.wLength = len;
     req.pData = (void *)buf;
-    req.noDataTimeout = 1000;
-    req.completionTimeout = 1000;
+    uint32_t to = (timeout_ms > 0) ? timeout_ms : 1000;
+    req.noDataTimeout = to;
+    req.completionTimeout = to;
 
     kern_return_t kr = (*dev)->DeviceRequestTO(dev, &req);
     return (kr == KERN_SUCCESS) ? 0 : (int)kr;

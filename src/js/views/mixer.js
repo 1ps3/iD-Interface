@@ -2260,6 +2260,7 @@ export function createMixerView(container, store) {
         if (!el || !key) return;
         el.addEventListener("dblclick", (e) => {
           e.stopPropagation();
+          if (el.querySelector("input")) return;
           const curText = el.textContent.trim();
           const inp = document.createElement("input");
           inp.type = "text";
@@ -2284,6 +2285,7 @@ export function createMixerView(container, store) {
             if (!cancel && store.root && store.isPrefsLoaded()) writeDeviceBucketFields({ channelNames: map });
           };
           inp.addEventListener("click", (ev) => ev.stopPropagation());
+          inp.addEventListener("dblclick", (ev) => ev.stopPropagation());
           inp.addEventListener("keydown", (ev) => {
             if (ev.key === "Enter") { ev.preventDefault(); commit(false); }
             else if (ev.key === "Escape") { ev.preventDefault(); commit(true); }
@@ -2448,6 +2450,7 @@ export function createMixerView(container, store) {
         el.title = "Double-click to type exact dB";
         el.addEventListener("dblclick", (e) => {
           e.stopPropagation();
+          if (el.querySelector("input")) return;
           const cur = getVal();
           const inp = document.createElement("input");
           inp.type = "text";
@@ -2467,6 +2470,7 @@ export function createMixerView(container, store) {
               setDbReadout(el, getVal());
             }
           };
+          inp.addEventListener("dblclick", (ev) => ev.stopPropagation());
           inp.addEventListener("keydown", (ev) => {
             if (ev.key === "Enter") { ev.preventDefault(); commit(false); }
             else if (ev.key === "Escape") { ev.preventDefault(); commit(true); }
@@ -2614,31 +2618,45 @@ export function createMixerView(container, store) {
     }, 40);
   }
 
+  let lastChannelNamesSig = "";
+
   store.onUiPrefs((prefs) => {
     let changed = false;
-    if (Number.isInteger(prefs.mixerBus) && prefs.mixerBus >= 0 && prefs.mixerBus <= 3) {
+    if (
+      Number.isInteger(prefs.mixerBus) &&
+      prefs.mixerBus >= 0 &&
+      prefs.mixerBus <= 3 &&
+      prefs.mixerBus !== activeBusIdx
+    ) {
       activeBusIdx = prefs.mixerBus;
       store.setActiveMixBus(activeBusIdx);
       busBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.bus) === activeBusIdx));
       changed = true;
     }
-    if (typeof prefs.showDigital === "boolean") {
+    if (typeof prefs.showDigital === "boolean" && prefs.showDigital !== showDigital) {
       showDigital = prefs.showDigital;
       btnToggleDig.classList.toggle("active", showDigital);
       btnToggleDig.textContent = showDigital ? "HIDE DIG" : "SHOW DIG";
       changed = true;
     }
-    if (typeof prefs.inspectorOpen === "boolean") {
+    if (typeof prefs.inspectorOpen === "boolean" && prefs.inspectorOpen !== inspectorOpen) {
       inspectorOpen = prefs.inspectorOpen;
       btnToggleInspector.classList.toggle("active", inspectorOpen);
       inspectorEl.style.display = inspectorOpen ? "flex" : "none";
       changed = true;
     }
-    if (Number.isInteger(prefs.inspectedChannel) && prefs.inspectedChannel >= -1) {
+    if (
+      Number.isInteger(prefs.inspectedChannel) &&
+      prefs.inspectedChannel >= -1 &&
+      prefs.inspectedChannel !== inspectedChannel
+    ) {
       inspectedChannel = prefs.inspectedChannel;
       changed = true;
     }
-    if (prefs.inspectorTab === "strip" || prefs.inspectorTab === "eq" || prefs.inspectorTab === "comp") {
+    if (
+      (prefs.inspectorTab === "strip" || prefs.inspectorTab === "eq" || prefs.inspectorTab === "comp") &&
+      prefs.inspectorTab !== inspectorTab
+    ) {
       inspectorTab = prefs.inspectorTab;
       changed = true;
     }
@@ -2650,7 +2668,12 @@ export function createMixerView(container, store) {
           ? bucket.activeSceneIdx
           : -1;
       syncSceneButtons();
-      if (changed || (bucket.channelNames && Object.keys(bucket.channelNames).length > 0)) {
+      const namesSig = JSON.stringify(bucket.channelNames || {});
+      const namesChanged = namesSig !== lastChannelNamesSig;
+      if (namesChanged) {
+        lastChannelNamesSig = namesSig;
+      }
+      if (changed || (namesChanged && bucket.channelNames && Object.keys(bucket.channelNames).length > 0)) {
         rebuildMixer();
       }
       if (activeSceneIdx === -1 && !bucket.workingScene) {
@@ -2665,6 +2688,7 @@ export function createMixerView(container, store) {
     disarmSceneSave();
     ensureLegacyDeviceBucketMigrated();
     const bucket = readDeviceBucket();
+    lastChannelNamesSig = JSON.stringify(bucket.channelNames || {});
     activeSceneIdx =
       typeof bucket.activeSceneIdx === "number" && bucket.activeSceneIdx >= -1 && bucket.activeSceneIdx < 4
         ? bucket.activeSceneIdx
@@ -2673,7 +2697,7 @@ export function createMixerView(container, store) {
     if (
       activeSceneIdx >= 0 &&
       store.isPrefsLoaded() &&
-      store.getActiveDeviceEntry()?.engine === "adm" &&
+      store.activeEngine === "adm" &&
       bucket.scenes?.[activeSceneIdx]
     ) {
       applySceneMixerOnly(bucket.scenes[activeSceneIdx]);

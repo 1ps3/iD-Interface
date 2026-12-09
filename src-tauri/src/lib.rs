@@ -3,10 +3,10 @@ mod valuetree;
 
 use direct_usb::{
     build_direct_context_for_device, collect_mixer_relatch_targets, is_driver_dll_available,
-    load_boot_state, poll_hardware_events, poll_hardware_meters, poll_watched_front_panel,
-    read_hardware_serial, relatch_mixer_slice, save_boot_state, write_fn_key_mode,
-    write_param_batch_to_hardware, BackendInfo, BackendMode, DirectUsbSettings, TusbApi,
-    UsbDeviceInfo,
+    is_fatal_ep0_status, load_boot_state, poll_hardware_events, poll_hardware_meters,
+    poll_watched_front_panel, read_hardware_serial, relatch_mixer_slice, save_boot_state,
+    write_fn_key_mode, write_param_batch_to_hardware, BackendInfo, BackendMode, DirectUsbSettings,
+    TusbApi, UsbDeviceInfo,
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
@@ -2003,6 +2003,13 @@ async fn set_window_size(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || min_width.is_some_and(|v| !v.is_finite())
+        || min_height.is_some_and(|v| !v.is_finite())
+    {
+        return Err("Invalid window dimensions".into());
+    }
     let target_full = is_full.unwrap_or_else(|| resizable.unwrap_or(true));
     let prev_full = CURRENT_WINDOW_IS_FULL.load(Ordering::Relaxed);
     cancel_pending_layout_save();
@@ -2148,6 +2155,9 @@ async fn resize_compact_window(
     height: f64,
     window: tauri::WebviewWindow,
 ) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() {
+        return Err("Invalid compact window dimensions".into());
+    }
     let clamped_w = width.clamp(320.0, 660.0);
     let clamped_h = height.clamp(215.0, 444.0);
 
@@ -2508,7 +2518,8 @@ fn emit_window_state_if_changed(window: &tauri::WebviewWindow, force: bool) -> W
     win32_sync_dwm_frame(window, CURRENT_WINDOW_IS_FULL.load(Ordering::Relaxed));
 
     let bits = state.bits();
-    if force || LAST_STATE_BITS.swap(bits, Ordering::Relaxed) != bits {
+    let prev = LAST_STATE_BITS.swap(bits, Ordering::Relaxed);
+    if force || prev != bits {
         let _ = window.emit("window-state-changed", state);
     }
     state
@@ -2799,28 +2810,45 @@ async fn tray_menu_action(
             }
         }
         "toggle_mute" => {
-            let change = {
+            let changes = {
                 let mut st = state.store.lock().await;
-                if st.pending_switch_id.is_some() {
-                    None
-                } else if let Some(path) = st.main_mute_path.clone() {
-                    let cur = st.get_int_val(&Some(path.clone()));
-                    let next = if cur != 0 { 0 } else { 1 };
-                    let val = JuceVar::Int(next);
-                    if let Some(root) = st.root.as_mut() {
-                        if let Some(node) = root.get_path_mut(&path) {
-                            node.props.insert("value".into(), val.clone());
+                let mut out: Vec<(Vec<usize>, JuceVar)> = Vec::new();
+                if st.pending_switch_id.is_none() {
+                    let global_muted = st.get_int_val(&st.global_mute_path) != 0;
+                    let main_muted = st.get_int_val(&st.main_mute_path) != 0;
+                    if global_muted {
+                        // Tray menu shows "MUTED" when either Global Mute or Main Mute is active;
+                        // clicking it while Global Mute is active must unmute rather than muting Main.
+                        if let Some(gp) = st.global_mute_path.clone() {
+                            out.push((gp, JuceVar::Int(0)));
+                        }
+                        if main_muted {
+                            if let Some(mp) = st.main_mute_path.clone() {
+                                out.push((mp, JuceVar::Int(0)));
+                            }
+                        }
+                    } else if let Some(path) = st.main_mute_path.clone() {
+                        let next = if main_muted { 0 } else { 1 };
+                        out.push((path, JuceVar::Int(next)));
+                    }
+                    let mut config_dirty = false;
+                    for (path, val) in &out {
+                        if let Some(root) = st.root.as_mut() {
+                            if let Some(node) = root.get_path_mut(path) {
+                                node.props.insert("value".into(), val.clone());
+                            }
+                        }
+                        if st.record_engine_setting(path, val) {
+                            config_dirty = true;
                         }
                     }
-                    if st.record_engine_setting(&path, &val) {
+                    if config_dirty {
                         st.save_current_config();
                     }
-                    Some((path, val))
-                } else {
-                    None
                 }
+                out
             };
-            if let Some((path, val)) = change {
+            for (path, val) in changes {
                 let _ = state.cmd_tx.send(OutboundPropertyChange {
                     path: path.clone(),
                     prop: "value".into(),
@@ -3050,12 +3078,23 @@ async fn install_app_update(
             .map_err(|e| format!("download failed: {e}"))?;
 
             if dl.success() && tmp_setup.exists() {
+                let valid_pe = std::fs::metadata(&tmp_setup)
+                    .map(|m| m.len() >= 500_000)
+                    .unwrap_or(false)
+                    && std::fs::read(&tmp_setup)
+                        .map(|b| b.len() >= 2 && b[0] == b'M' && b[1] == b'Z')
+                        .unwrap_or(false);
+                if !valid_pe {
+                    let _ = std::fs::remove_file(&tmp_setup);
+                    return Err("Downloaded installer is not a valid Windows executable".into());
+                }
                 let _ = std::process::Command::new(&tmp_setup).spawn();
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 let _ = tokio::task::spawn_blocking(wait_for_usb_worker_shutdown).await;
                 app.exit(0);
                 return Ok("restarting".into());
             }
+            let _ = std::fs::remove_file(&tmp_setup);
         }
 
         open_external_url(fallback_url).await?;
@@ -3065,8 +3104,10 @@ async fn install_app_update(
     #[cfg(target_os = "macos")]
     {
         let _ = (portable_url, setup_url);
-        let allowed = fallback_url.starts_with("https://github.com/1ps3/iD-Interface/")
-            || fallback_url.starts_with("https://objects.githubusercontent.com/");
+        let allowed = fallback_url.starts_with("https://github.com/1ps3/iD-Interface/releases/download/")
+            && !fallback_url.contains("..")
+            && fallback_url.is_ascii()
+            && !fallback_url.chars().any(|c| c.is_whitespace() || c.is_control());
         if !allowed || !fallback_url.to_ascii_lowercase().ends_with(".dmg") {
             open_external_url(fallback_url).await?;
             return Ok("browser".into());
@@ -3308,44 +3349,63 @@ fn spawn_mdns_browser(addr_tx: watch::Sender<Option<SocketAddr>>) {
     }
 
     std::thread::spawn(move || {
-        // Defer starting mDNS multicast sockets while Direct USB mode is active so Direct USB
-        // users never trigger Windows Firewall prompts or background mDNS traffic.
-        while DIRECT_USB_ACTIVE.load(Ordering::Relaxed) {
+        // Keep `addr_tx` alive and retry with backoff if mDNS init fails so `run_adm_session`
+        // never enters a tight `RecvError` spin loop.
+        loop {
+            // Defer starting mDNS multicast sockets while Direct USB mode is active so Direct USB
+            // users never trigger Windows Firewall prompts or background mDNS traffic.
+            while DIRECT_USB_ACTIVE.load(Ordering::Relaxed) {
+                if APP_EXITING.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
             if APP_EXITING.load(Ordering::Relaxed) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let Ok(mdns) = ServiceDaemon::new() else { return };
-        let Ok(receiver) = mdns.browse("_adm._tcp.local.") else { return };
-
-        while let Ok(event) = receiver.recv() {
-            if APP_EXITING.load(Ordering::Relaxed) {
+            let Ok(mdns) = ServiceDaemon::new() else {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+            let Ok(receiver) = mdns.browse("_adm._tcp.local.") else {
                 let _ = mdns.shutdown();
-                break;
-            }
-            match event {
-                ServiceEvent::ServiceResolved(info) => {
-                    // Only connect to AudientDeviceManager (TXT type=Server), never to iD Control clients
-                    let is_server = info
-                        .get_property_val_str("type")
-                        .map(|t| t.eq_ignore_ascii_case("Server"))
-                        .unwrap_or_else(|| info.get_fullname().starts_with("ADM"));
-                    if !is_server {
-                        continue;
-                    }
-                    let port = info.get_port();
-                    // Always connect over local loopback so we never hijack a neighbor's interface on shared studio Wi-Fi
-                    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                    let _ = addr_tx.send(Some(SocketAddr::new(ip, port)));
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+
+            while let Ok(event) = receiver.recv() {
+                if APP_EXITING.load(Ordering::Relaxed) {
+                    let _ = mdns.shutdown();
+                    return;
                 }
-                ServiceEvent::ServiceRemoved(_, fullname) => {
-                    if fullname.starts_with("ADM") {
-                        let _ = addr_tx.send(None);
+                match event {
+                    ServiceEvent::ServiceResolved(info) => {
+                        // Only connect to AudientDeviceManager (TXT type=Server), never to iD Control clients
+                        let is_server = info
+                            .get_property_val_str("type")
+                            .map(|t| t.eq_ignore_ascii_case("Server"))
+                            .unwrap_or_else(|| info.get_fullname().starts_with("ADM"));
+                        if !is_server {
+                            continue;
+                        }
+                        let port = info.get_port();
+                        // Always connect over local loopback so we never hijack a neighbor's interface on shared studio Wi-Fi
+                        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                        let _ = addr_tx.send(Some(SocketAddr::new(ip, port)));
                     }
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        if fullname.starts_with("ADM") {
+                            let _ = addr_tx.send(None);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            let _ = mdns.shutdown();
+            if APP_EXITING.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(5));
         }
     });
 }
@@ -3427,6 +3487,7 @@ async fn handle_adm_frame(
             let mut hp1_db: Option<f64> = None;
             let mut needs_snapshot = changes.len() > 16;
             let mut structural_change = false;
+            let mut tree_already_loaded = false;
 
             let snapshot = {
                 let mut st = store.lock().await;
@@ -3485,6 +3546,8 @@ async fn handle_adm_frame(
                                 structural_change = true;
                             } else if let SyncChange::FullSync(tree) = other {
                                 st.load_tree(tree);
+                                structural_change = true;
+                                tree_already_loaded = true;
                             }
                         }
                     }
@@ -3494,8 +3557,10 @@ async fn handle_adm_frame(
                 let mut conn_transition: Option<(bool, Option<String>)> = None;
                 if structural_change {
                     let was_conn = st.connected;
-                    if let Some(tree) = st.root.take() {
-                        st.load_tree(tree);
+                    if !tree_already_loaded {
+                        if let Some(tree) = st.root.take() {
+                            st.load_tree(tree);
+                        }
                     }
                     let now_conn = st.device_path.is_some();
                     st.connected = now_conn;
@@ -3706,14 +3771,44 @@ async fn run_direct_usb_session(
         }
     }
 
+    fn usb_log(log_path: Option<&PathBuf>, msg: &str) {
+        eprintln!("[DirectUSB] {msg}");
+        if let Some(p) = log_path {
+            use std::io::Write;
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| format!("{}.{:03}", d.as_secs(), d.subsec_millis()))
+                .unwrap_or_else(|_| "0.000".into());
+            let truncate = std::fs::metadata(p).map(|m| m.len() > 131_072).unwrap_or(false);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(truncate)
+                .append(!truncate)
+                .open(p)
+            {
+                let _ = writeln!(f, "[{ts}] {msg}");
+            }
+        }
+    }
+
     let (usb_cmd_tx, usb_cmd_rx) = std::sync::mpsc::channel::<UsbCmd>();
     let (usb_ev_tx, mut usb_ev_rx) = mpsc::unbounded_channel::<UsbEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = stop_flag.clone();
-    let (init_profiles, init_selected_id) = {
+    let (init_profiles, init_selected_id, log_path) = {
         let st = store.lock().await;
-        (WorkerProfiles::from_store(&st), st.config.selected_device_id.clone())
+        let lp = st
+            .config_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("direct_usb.log")));
+        (
+            WorkerProfiles::from_store(&st),
+            st.config.selected_device_id.clone(),
+            lp,
+        )
     };
+    let worker_log_path = log_path.clone();
     let live_profiles = Arc::new(std::sync::Mutex::new(init_profiles));
     let worker_profiles = live_profiles.clone();
 
@@ -3785,10 +3880,11 @@ async fn run_direct_usb_session(
                 }
 
                 // On Windows hot-plug (`had_disconnected && !intentional_switch`), watch PnP
-                // passively first and let `audientusbaudio.sys`, Windows `AudioEndpointBuilder`
-                // (all 12 WDM endpoints), and `AudientAppLauncher.exe` finish their EP0 bring-up
-                // BEFORE we call `TUSBAUDIO_EnumerateDevices` / `OpenDeviceByIndex` (avoids
-                // double-open churn and EP0 collisions that cause `0xEF000011` `XACT_ERROR`).
+                // passively first until BOTH the USB composite device AND the WDM/KS audio driver
+                // (`TUSBAUDIO_ENUM\VID_2708...`) have started, then let Windows `AudioEndpointBuilder`
+                // (all 12 WDM endpoints) and `AudioSrv` finish their EP0 bring-up BEFORE we call
+                // `TUSBAUDIO_EnumerateDevices` / `OpenDeviceByIndex` (avoids EP0 collisions that
+                // cause `0xEF000011` `XACT_ERROR` and wedge Windows WDM audio playback).
                 #[cfg(target_os = "windows")]
                 let mut windows_pre_settled = false;
                 #[cfg(target_os = "windows")]
@@ -3814,8 +3910,35 @@ async fn run_direct_usb_session(
                             continue;
                         }
                         if fail_streak == 0 {
+                            usb_log(
+                                worker_log_path.as_ref(),
+                                "Hot-plug detected on PnP; waiting for WDM/KS audio driver + settle...",
+                            );
+                            // Wait up to 6 s for `audientusbaudio.sys` to bring up `TUSBAUDIO_ENUM`
+                            let mut ks_wait_ms = 0u64;
+                            while ks_wait_ms < 6000
+                                && !api.is_audio_driver_ready_passive()
+                                && !stop_worker.load(Ordering::Relaxed)
+                                && !APP_EXITING.load(Ordering::Relaxed)
+                            {
+                                interruptible_sleep(
+                                    250,
+                                    &stop_worker,
+                                    &usb_cmd_rx,
+                                    &mut desired_device_id,
+                                    &mut intentional_switch,
+                                );
+                                ks_wait_ms += 250;
+                            }
+                            if stop_worker.load(Ordering::Relaxed)
+                                || APP_EXITING.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            // Give Windows AudioEndpointBuilder + AudioSrv 3.5 s to finish opening
+                            // WDM endpoints before touching EP0.
                             interruptible_sleep(
-                                2200,
+                                3500,
                                 &stop_worker,
                                 &usb_cmd_rx,
                                 &mut desired_device_id,
@@ -3846,8 +3969,10 @@ async fn run_direct_usb_session(
                         }
                         #[cfg(target_os = "windows")]
                         let is_ep0_unresponsive = err.contains("unresponsive");
+                        #[cfg(target_os = "windows")]
+                        let is_still_initializing = err.contains("still initializing");
                         if err != last_err_msg {
-                            eprintln!("[DirectUSB] {err}");
+                            usb_log(worker_log_path.as_ref(), &err);
                             last_err_msg = err;
                         }
                         had_disconnected = true;
@@ -3861,27 +3986,34 @@ async fn run_direct_usb_session(
                             // Only reload `audientusbaudioapi_x64.dll` when Windows PnP sees a
                             // physically connected MK3 that Thesycon's DLL failed to open (with
                             // capped backoff) — NEVER churn `FreeLibrary`/`LoadLibraryExW` while
-                            // unplugged or hammer xHCI when hardware EP0 returned XACT_ERROR.
+                            // unplugged, while firmware is still booting (`DEVICE_INITIALISED==0`),
+                            // or when hardware EP0 returned XACT_ERROR.
                             let pnp_sees_mk3 = !scanned.is_empty()
                                 || api
                                     .list_devices_passive()
                                     .map(|v| !v.is_empty())
                                     .unwrap_or(false);
                             if pnp_sees_mk3 {
-                                let should_reload = if is_ep0_unresponsive {
-                                    fail_streak == 2
-                                } else {
-                                    fail_streak == 3
-                                        || fail_streak == 8
-                                        || (fail_streak <= 40 && fail_streak % 12 == 0)
-                                };
+                                let should_reload = !is_ep0_unresponsive
+                                    && !is_still_initializing
+                                    && (fail_streak == 6
+                                        || (fail_streak <= 36 && fail_streak % 15 == 0));
                                 if should_reload {
-                                    eprintln!(
-                                        "[DirectUSB] Reloading USB driver API (fail_streak={fail_streak}, pnp_present=true)"
+                                    usb_log(
+                                        worker_log_path.as_ref(),
+                                        &format!(
+                                            "Reloading USB driver API (fail_streak={fail_streak}, pnp_present=true)"
+                                        ),
                                     );
                                     needs_api_reload = true;
                                 }
-                                if is_ep0_unresponsive { 2500 } else { 800 }
+                                if is_ep0_unresponsive {
+                                    if fail_streak >= 3 { 5000 } else { 2500 }
+                                } else if is_still_initializing {
+                                    500
+                                } else {
+                                    800
+                                }
                             } else {
                                 fail_streak = 0;
                                 1200
@@ -3957,7 +4089,10 @@ async fn run_direct_usb_session(
                     }
                 }
                 desired_device_id = Some(info.id.clone());
-                eprintln!("[DirectUSB] Connected: {} (PID {:04X})", info.model, info.pid);
+                usb_log(
+                    worker_log_path.as_ref(),
+                    &format!("Connected: {} (PID {:04X}, id={})", info.model, info.pid, info.id),
+                );
 
                 let (snap_settings, snap_custom_fn) = worker_profiles
                     .lock()
@@ -3996,12 +4131,15 @@ async fn run_direct_usb_session(
                 });
 
                 let connect_instant = std::time::Instant::now();
-                let mut last_event_poll = connect_instant + Duration::from_millis(25);
-                let mut last_panel_poll = connect_instant + Duration::from_millis(45);
-                let mut last_meter_poll = connect_instant + Duration::from_millis(65);
+                let mut last_event_poll = connect_instant + Duration::from_millis(50);
+                let mut last_panel_poll = connect_instant + Duration::from_millis(90);
+                // Delay meter polling for 1.5 s after connect so hot-plug restore + WDM audio
+                // bring-up never collide with 4x EP0 meter bursts.
+                let mut last_meter_poll = connect_instant + Duration::from_millis(1500);
                 let mut last_dev_scan = connect_instant;
                 let mut err_streak = 0u32;
-                // Two gentle post-connect mixer drip-relatch passes (+1.2s and +3.2s) guarantee that
+                let mut last_err_status: u32 = 0;
+                // Two gentle post-connect mixer drip-relatch passes (+1.8s and +4.5s) guarantee that
                 // XMOS Tile 1's live audio mixer (`Virt 3/4`, etc.) matches the UI faders even if
                 // Windows `AudioSrv` opens WDM `Virtual Output` streams seconds after USB plug-in.
                 let mut relatch_pass: u8 = 0;
@@ -4121,37 +4259,77 @@ async fn run_direct_usb_session(
                     }
 
                     let ui_active = UI_SURFACE_ACTIVE.load(Ordering::Relaxed);
-                    let event_interval = Duration::from_millis(if ui_active { 35 } else { 100 });
-                    let panel_interval = Duration::from_millis(if ui_active { 65 } else { 180 });
-                    let meter_interval = Duration::from_millis(40);
+                    #[cfg(target_os = "windows")]
+                    let (event_interval, panel_interval, meter_interval) = (
+                        Duration::from_millis(if ui_active { 50 } else { 120 }),
+                        Duration::from_millis(if ui_active { 80 } else { 200 }),
+                        Duration::from_millis(50),
+                    );
+                    #[cfg(not(target_os = "windows"))]
+                    let (event_interval, panel_interval, meter_interval) = (
+                        Duration::from_millis(if ui_active { 35 } else { 100 }),
+                        Duration::from_millis(if ui_active { 65 } else { 180 }),
+                        Duration::from_millis(40),
+                    );
 
                     let now = std::time::Instant::now();
                     let since_connect_ms = now.saturating_duration_since(connect_instant).as_millis();
-                    if (relatch_pass == 0 && since_connect_ms >= 1200)
-                        || (relatch_pass == 1 && relatch_queue.is_empty() && since_connect_ms >= 3200)
-                    {
-                        relatch_pass += 1;
+                    if relatch_pass == 0 && since_connect_ms >= 2500 {
+                        relatch_pass = 1;
                         relatch_queue = collect_mixer_relatch_targets(&ctx);
                         relatch_cursor = 0;
-                    }
-                    if relatch_cursor < relatch_queue.len()
-                        && now.saturating_duration_since(last_relatch_step) >= Duration::from_millis(45)
-                    {
-                        last_relatch_step = now;
-                        let end = (relatch_cursor + 4).min(relatch_queue.len());
-                        let include_bus = relatch_cursor == 0;
-                        relatch_mixer_slice(&dev, &ctx, &relatch_queue[relatch_cursor..end], include_bus);
-                        relatch_cursor = end;
-                        if relatch_cursor >= relatch_queue.len() {
-                            relatch_queue.clear();
-                        }
+                        usb_log(
+                            worker_log_path.as_ref(),
+                            &format!(
+                                "Starting mixer relatch pass {} ({} channels)",
+                                relatch_pass,
+                                relatch_queue.len()
+                            ),
+                        );
                     }
 
                     let mut tick_ctrl_ok = false;
                     let mut tick_ctrl_err: Option<u32> = None;
+                    let mut did_ep0_this_tick = false;
 
-                    if now >= last_event_poll && now.duration_since(last_event_poll) >= event_interval {
+                    if relatch_cursor < relatch_queue.len()
+                        && now.saturating_duration_since(last_relatch_step) >= Duration::from_millis(80)
+                    {
+                        last_relatch_step = now;
+                        did_ep0_this_tick = true;
+                        let end = (relatch_cursor + 2).min(relatch_queue.len());
+                        let include_bus = relatch_cursor == 0;
+                        match relatch_mixer_slice(&dev, &ctx, &relatch_queue[relatch_cursor..end], include_bus) {
+                            Ok(()) => {
+                                tick_ctrl_ok = true;
+                                relatch_cursor = end;
+                                if relatch_cursor >= relatch_queue.len() {
+                                    relatch_queue.clear();
+                                }
+                            }
+                            Err(st) => {
+                                usb_log(
+                                    worker_log_path.as_ref(),
+                                    &format!("Mixer relatch pass {relatch_pass} failed (0x{st:08X})"),
+                                );
+                                relatch_queue.clear();
+                                relatch_cursor = 0;
+                                if is_fatal_ep0_status(st) {
+                                    tick_ctrl_err = Some(st);
+                                }
+                            }
+                        }
+                    }
+
+                    // Run at most ONE poll category per loop tick so EP0 never receives stacked
+                    // bursts from events + front panel + meters simultaneously.
+                    if !did_ep0_this_tick
+                        && tick_ctrl_err.is_none()
+                        && now >= last_event_poll
+                        && now.duration_since(last_event_poll) >= event_interval
+                    {
                         last_event_poll = now;
+                        did_ep0_this_tick = true;
                         match poll_hardware_events(&dev, &mut ctx) {
                             Ok(updates) => {
                                 tick_ctrl_ok = true;
@@ -4172,11 +4350,13 @@ async fn run_direct_usb_session(
                         }
                     }
 
-                    if tick_ctrl_err.is_none()
+                    if !did_ep0_this_tick
+                        && tick_ctrl_err.is_none()
                         && now >= last_panel_poll
                         && now.duration_since(last_panel_poll) >= panel_interval
                     {
                         last_panel_poll = now;
+                        did_ep0_this_tick = true;
                         match poll_watched_front_panel(&dev, &mut ctx, false) {
                             Ok(updates) => {
                                 tick_ctrl_ok = true;
@@ -4197,18 +4377,27 @@ async fn run_direct_usb_session(
                         }
                     }
 
-                    // Skip EP0 meter polling when minimized/hidden or if a control read NAKed this tick
+                    // Skip EP0 meter polling when minimized/hidden, while relatching, or if another
+                    // EP0 poll already ran this tick.
                     if ui_active
+                        && !did_ep0_this_tick
+                        && relatch_queue.is_empty()
                         && tick_ctrl_err.is_none()
                         && now >= last_meter_poll
                         && now.duration_since(last_meter_poll) >= meter_interval
                     {
                         last_meter_poll = now;
-                        if let Ok(frame) = poll_hardware_meters(&dev, ctx.analog_count, ctx.digital_count) {
-                            let _ = usb_ev_tx.send(UsbEvent::Meters {
-                                device_id: info.id.clone(),
-                                frame,
-                            });
+                        match poll_hardware_meters(&dev, ctx.analog_count, ctx.digital_count) {
+                            Ok(frame) => {
+                                let _ = usb_ev_tx.send(UsbEvent::Meters {
+                                    device_id: info.id.clone(),
+                                    frame,
+                                });
+                            }
+                            Err(st) if is_fatal_ep0_status(st) => {
+                                tick_ctrl_err = Some(st);
+                            }
+                            Err(_) => {}
                         }
                     }
 
@@ -4216,9 +4405,16 @@ async fn run_direct_usb_session(
                         err_streak = 0;
                     } else if let Some(st) = tick_ctrl_err {
                         err_streak += 1;
+                        last_err_status = st;
+                        if err_streak == 1 || err_streak == 3 {
+                            usb_log(
+                                worker_log_path.as_ref(),
+                                &format!("EP0 poll error (status=0x{st:08X}, err_streak={err_streak})"),
+                            );
+                        }
                         #[cfg(target_os = "windows")]
                         let max_errs = {
-                            let fatal_ep0 = matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030);
+                            let fatal_ep0 = is_fatal_ep0_status(st);
                             let unplugged = api
                                 .list_devices_passive()
                                 .map(|v| v.is_empty())
@@ -4282,15 +4478,15 @@ async fn run_direct_usb_session(
                 drop(dev);
 
                 if !intentional_switch {
-                    eprintln!("[DirectUSB] Disconnected: {} (err_streak={err_streak})", info.model);
+                    usb_log(
+                        worker_log_path.as_ref(),
+                        &format!(
+                            "Disconnected: {} (err_streak={err_streak}, last_status=0x{last_err_status:08X})",
+                            info.model
+                        ),
+                    );
                     had_disconnected = true;
                     notified_disconnected = true;
-                    #[cfg(target_os = "windows")]
-                    {
-                        // Reload audientusbaudioapi_x64.dll fresh after an unexpected USB unplug so
-                        // Thesycon's in-process device table can never wedge across hot-replugs.
-                        needs_api_reload = true;
-                    }
                     let _ = usb_ev_tx.send(UsbEvent::Disconnected {
                         device_id: Some(info.id.clone()),
                     });
@@ -4391,20 +4587,22 @@ async fn run_direct_usb_session(
                                     let hp1_p = st.hp1_vol_path.clone();
                                     let mv_p = st.main_vol_path.clone();
                                     let mut restored_hp1_db: Option<f64> = None;
+                                    for (p, v) in &mut restore_cmds {
+                                        if *p == hp1_p || mv_p.as_ref() == Some(p) {
+                                            if let Some(d) = v.as_f64() {
+                                                *v = JuceVar::Double(d.clamp(-128.0, 0.0));
+                                            }
+                                        }
+                                        if *p == hp1_p {
+                                            if let Some(db) = v.as_f64() {
+                                                restored_hp1_db = Some(db);
+                                            }
+                                        }
+                                    }
                                     if let Some(root) = st.root.as_mut() {
                                         for (p, v) in &restore_cmds {
-                                            let safe_v = if *p == hp1_p || mv_p.as_ref() == Some(p) {
-                                                v.as_f64().map(|d| JuceVar::Double(d.clamp(-128.0, 0.0))).unwrap_or_else(|| v.clone())
-                                            } else {
-                                                v.clone()
-                                            };
-                                            if *p == hp1_p {
-                                                if let Some(db) = safe_v.as_f64() {
-                                                    restored_hp1_db = Some(db);
-                                                }
-                                            }
                                             if let Some(n) = root.get_path_mut(p) {
-                                                n.props.insert("value".into(), safe_v);
+                                                n.props.insert("value".into(), v.clone());
                                             }
                                         }
                                     }
@@ -4438,6 +4636,26 @@ async fn run_direct_usb_session(
                         local_active_id = dev_info.id.clone();
                         local_switching = false;
                         if let Some(ref t) = restore_tree {
+                            let sample_names: Vec<String> = restore_cmds
+                                .iter()
+                                .take(10)
+                                .map(|(p, _)| {
+                                    t.get_path(p)
+                                        .and_then(|n| n.props.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?")
+                                        .to_string()
+                                })
+                                .collect();
+                            usb_log(
+                                log_path.as_ref(),
+                                &format!(
+                                    "Queuing {} hot-plug restore params for {} [{}]",
+                                    restore_cmds.len(),
+                                    dev_info.model,
+                                    sample_names.join(", ")
+                                ),
+                            );
                             for (p, v) in restore_cmds {
                                 let _ = usb_cmd_tx.send(UsbCmd::SetParam {
                                     device_id: dev_info.id.clone(),
@@ -4489,8 +4707,10 @@ async fn run_direct_usb_session(
                                         }
                                     }
                                 }
-                                if is_sr {
-                                    if st.record_engine_setting(&path, &value) {
+                                if is_sr || st.main_vol_path.as_ref() == Some(&path) {
+                                    let had_ref_snap = st.prev_main_vol_before_ref.is_some();
+                                    let dirty = st.record_engine_setting(&path, &value);
+                                    if dirty || (had_ref_snap && st.prev_main_vol_before_ref.is_none()) {
                                         st.save_current_config();
                                     }
                                 }
@@ -5012,6 +5232,12 @@ async fn run_backend_coordinator(
                     &backend_info,
                 )
                 .await;
+                if *mode_rx.borrow() == BackendMode::Adm && !APP_EXITING.load(Ordering::Relaxed) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = mode_rx.changed() => {}
+                    }
+                }
             }
         }
     }
@@ -5219,8 +5445,6 @@ pub fn run() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (addr_tx, addr_rx) = watch::channel(None);
 
-    spawn_mdns_browser(addr_tx);
-
     let cmd_tx_loop = cmd_tx.clone();
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "macos"))]
@@ -5278,6 +5502,8 @@ pub fn run() {
             } else {
                 adm_store.config.backend_mode
             };
+            DIRECT_USB_ACTIVE.store(initial_mode == BackendMode::DirectUsb, Ordering::SeqCst);
+            spawn_mdns_browser(addr_tx);
             let (mode_tx, mode_rx) = watch::channel(initial_mode);
             let backend_info = Arc::new(Mutex::new(BackendInfo {
                 mode: initial_mode,

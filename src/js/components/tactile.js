@@ -462,9 +462,10 @@ export function initStudioTactile() {
   document.addEventListener(
     "pointerdown",
     (e) => {
-      if (isLiquidGlass()) return;
+      if (isLiquidGlass() || e.button !== 0) return;
       const slider = e.target?.closest?.('input[type="range"]');
       if (!slider || slider.disabled) return;
+      endSliderDrag();
       activeSlider = slider;
       slider.classList.add("is-dragging");
       pulseReadoutLive(slider, 0);
@@ -474,6 +475,7 @@ export function initStudioTactile() {
 
   window.addEventListener("pointerup", endSliderDrag, true);
   window.addEventListener("pointercancel", endSliderDrag, true);
+  window.addEventListener("blur", endSliderDrag);
 }
 
 /**
@@ -623,23 +625,24 @@ export function wireUpdateCheckButton(
     clearTimeout(btn._uiSustainedFlashTimer);
 
     if (lastResult?.status === "available" && onUpdateFn) {
+      const pendingRes = lastResult;
       lockWidth();
       btn.disabled = true;
       btn.textContent = updatingLabel;
-      if (statusEl && lastResult.latestVersion) {
-        statusEl.textContent = `Downloading v${lastResult.latestVersion} & restarting…`;
+      if (statusEl && pendingRes.latestVersion) {
+        statusEl.textContent = `Downloading v${pendingRes.latestVersion} & restarting…`;
       }
       const restoreUpdateReady = (openedBrowser = false) => {
         clearTimeout(restoreTimer);
         btn.disabled = false;
         btn.textContent = updateLabel;
         btn.classList.add("is-flash-ok");
-        if (openedBrowser && statusEl && lastResult.latestVersion) {
-          statusEl.textContent = `Opened v${lastResult.latestVersion} download page in browser`;
+        if (openedBrowser && statusEl && pendingRes?.latestVersion) {
+          statusEl.textContent = `Opened v${pendingRes.latestVersion} download page in browser`;
         }
       };
       try {
-        const outcome = await onUpdateFn(lastResult);
+        const outcome = await onUpdateFn(pendingRes);
         if (outcome === "browser") {
           restoreUpdateReady(true);
         } else {

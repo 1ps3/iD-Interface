@@ -63,6 +63,7 @@ function positionAndShowMenu(menu, anchorEl) {
   if (selItem) selItem.scrollIntoView({ block: "nearest" });
 
   requestAnimationFrame(() => {
+    if (activeMenu !== menu) return;
     if (!anchorEl.isConnected) {
       closeCustomMenu();
       return;

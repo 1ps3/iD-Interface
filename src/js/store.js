@@ -35,15 +35,17 @@ class AdmClientStore {
     this._mixBusSubs = new Set();
     this._deviceSubs = new Set();
     this.devices = [];
+    this.activeEngine = "direct_usb";
     this.activeMixBus = 0; // 0=Main Mix, 1=Mix A, 2=Mix B, 3=Reverb
     this.customFnMode = "none";
     this.uiPrefs = {};
     this._prefsLoaded = false;
     this._pendingPrefs = {};
     this._prefsSaveTimer = null;
+    this._prefsSaveResolvers = [];
     this._switchingDevice = false;
     this._switchTimer = null;
-    this._lastSent = new Map(); // pathKey -> { value, ts, lastLocalEditMs, timer, pendingVal, pendingPath }
+    this._lastSent = new Map(); // pathKey -> { value, ts, lastLocalEditMs, timer, pendingVal, pendingPath, inFlight, inFlightPromise }
   }
 
   _silentMeters() {
@@ -117,23 +119,37 @@ class AdmClientStore {
             const elapsed = performance.now() - slot.lastLocalEditMs;
             if (slot.timer || slot.inFlight || elapsed < 240) {
               slot.deferredRemoteVal = value;
-              if (slot.settleTimer) clearTimeout(slot.settleTimer);
-              const waitMs = Math.max(40, 250 - Math.max(0, elapsed));
-              slot.settleTimer = setTimeout(() => {
-                slot.settleTimer = null;
-                if (this._switchingDevice || slot.timer || slot.inFlight) return;
-                if (performance.now() - slot.lastLocalEditMs < 220) return;
-                const deferred = slot.deferredRemoteVal;
-                slot.deferredRemoteVal = undefined;
-                if (deferred !== undefined && this.getVal(path) !== deferred) {
-                  slot.value = deferred;
-                  this._applyLocal(path, "value", deferred);
-                  this._notify(this._paramSubs, path, "value", deferred, false);
-                }
-              }, waitMs);
+              slot.deferredRemotePath = path;
+              const scheduleSettle = (delayMs) => {
+                if (slot.settleTimer) clearTimeout(slot.settleTimer);
+                slot.settleTimer = setTimeout(() => {
+                  slot.settleTimer = null;
+                  if (this._switchingDevice) return;
+                  if (slot.timer || slot.inFlight) {
+                    scheduleSettle(60);
+                    return;
+                  }
+                  const sinceEdit = performance.now() - slot.lastLocalEditMs;
+                  if (sinceEdit < 220) {
+                    scheduleSettle(Math.max(40, 240 - sinceEdit));
+                    return;
+                  }
+                  const deferred = slot.deferredRemoteVal;
+                  const deferredPath = slot.deferredRemotePath || path;
+                  slot.deferredRemoteVal = undefined;
+                  slot.deferredRemotePath = undefined;
+                  if (deferred !== undefined && this.getVal(deferredPath) !== deferred) {
+                    slot.value = deferred;
+                    this._applyLocal(deferredPath, "value", deferred);
+                    this._notify(this._paramSubs, deferredPath, "value", deferred, false);
+                  }
+                }, delayMs);
+              };
+              scheduleSettle(Math.max(40, 250 - Math.max(0, elapsed)));
               return;
             }
             slot.deferredRemoteVal = undefined;
+            slot.deferredRemotePath = undefined;
             slot.value = value;
           }
         }
@@ -155,15 +171,24 @@ class AdmClientStore {
         this.devices = Array.isArray(e.payload) ? e.payload : [];
         this._notify(this._deviceSubs, this.devices);
       }),
+      listen("backend-info", (e) => {
+        if (e.payload && typeof e.payload.active_engine === "string") {
+          this.activeEngine = e.payload.active_engine;
+        }
+      }),
     ]);
 
-    const [status, snap, customFn, uiPrefs, devices] = await Promise.all([
+    const [status, snap, customFn, uiPrefs, devices, backendInfo] = await Promise.all([
       invoke("get_adm_status").catch(() => false),
       invoke("get_full_state").catch(() => null),
       invoke("get_custom_fn_mode").catch(() => "none"),
       invoke("get_ui_prefs").catch(() => ({})),
       invoke("list_devices").catch(() => []),
+      invoke("get_backend_info").catch(() => null),
     ]);
+    if (backendInfo && typeof backendInfo.active_engine === "string") {
+      this.activeEngine = backendInfo.active_engine;
+    }
     if (!seenDevEvent) {
       this.devices = Array.isArray(devices) ? devices : [];
       this._notify(this._deviceSubs, this.devices);
@@ -195,7 +220,7 @@ class AdmClientStore {
       this.connected = Boolean(status);
       this._notify(this._statusSubs, this.connected);
     }
-    if (snap && !seenSnapEvent) {
+    if (snap && !seenSnapEvent && this.connected) {
       this._loadSnapshot(snap);
     } else if (!this.root) {
       // Safety net: if backend finished connecting right as WebView mounted, pull snapshot once
@@ -205,8 +230,8 @@ class AdmClientStore {
           invoke("get_adm_status").catch(() => false),
           invoke("get_full_state").catch(() => null),
         ]);
-        if (lateSnap && !this.root) {
-          this.connected = Boolean(lateStatus);
+        if (lateStatus && lateSnap && !this.root) {
+          this.connected = true;
           this._notify(this._statusSubs, this.connected);
           this._loadSnapshot(lateSnap);
         }
@@ -257,7 +282,7 @@ class AdmClientStore {
     const updated = await invoke("set_device_nickname", { deviceId, nickname }).catch(() => null);
     if (Array.isArray(updated)) {
       this.devices = updated;
-      this._deviceSubs.forEach((fn) => fn(this.devices));
+      this._notify(this._deviceSubs, this.devices);
     }
   }
 
@@ -269,7 +294,7 @@ class AdmClientStore {
     if (!Number.isInteger(busIdx) || busIdx < 0 || busIdx > 3) return;
     if (this.activeMixBus === busIdx) return;
     this.activeMixBus = busIdx;
-    this._mixBusSubs.forEach((fn) => fn(busIdx));
+    this._notify(this._mixBusSubs, busIdx);
   }
 
   isPrefsLoaded() {
@@ -278,6 +303,14 @@ class AdmClientStore {
 
   getUiPref(key, fallback) {
     return this.uiPrefs[key] !== undefined ? this.uiPrefs[key] : fallback;
+  }
+
+  _drainPrefsSaveResolvers() {
+    const resolvers = this._prefsSaveResolvers;
+    this._prefsSaveResolvers = [];
+    for (const r of resolvers) {
+      try { r(); } catch {}
+    }
   }
 
   saveUiPref(key, value) {
@@ -292,11 +325,12 @@ class AdmClientStore {
     this._notify(this._prefsSubs, this.uiPrefs);
     if (this._prefsSaveTimer) clearTimeout(this._prefsSaveTimer);
     return new Promise((resolve) => {
+      this._prefsSaveResolvers.push(resolve);
       this._prefsSaveTimer = setTimeout(() => {
         this._prefsSaveTimer = null;
         invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } })
           .catch(() => {})
-          .finally(resolve);
+          .finally(() => this._drainPrefsSaveResolvers());
       }, 60);
     });
   }
@@ -305,7 +339,9 @@ class AdmClientStore {
     if (this._prefsSaveTimer) {
       clearTimeout(this._prefsSaveTimer);
       this._prefsSaveTimer = null;
-      await invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } }).catch(() => {});
+      await invoke("save_ui_prefs", { prefs: { ...this.uiPrefs } })
+        .catch(() => {})
+        .finally(() => this._drainPrefsSaveResolvers());
     }
     const sends = [];
     this._lastSent.forEach((slot) => {
@@ -313,17 +349,31 @@ class AdmClientStore {
         clearTimeout(slot.timer);
         slot.timer = null;
       }
-      if (slot.pendingVal !== undefined && slot.pendingVal !== slot.value) {
-        const valToSend = slot.pendingVal;
-        const pToSend = slot.pendingPath;
-        slot.pendingVal = undefined;
-        slot.value = valToSend;
-        slot.ts = performance.now();
-        sends.push(
-          invoke("set_param", { path: pToSend, value: valToSend }).catch(() => {
-            slot.value = undefined;
-          })
-        );
+      const runSlot = async () => {
+        if (slot.inFlightPromise) {
+          await slot.inFlightPromise.catch(() => {});
+        }
+        if (slot.pendingVal !== undefined && slot.pendingVal !== slot.value) {
+          const valToSend = slot.pendingVal;
+          const pToSend = slot.pendingPath;
+          slot.pendingVal = undefined;
+          slot.value = valToSend;
+          slot.ts = performance.now();
+          slot.inFlight = true;
+          const p = invoke("set_param", { path: pToSend, value: valToSend })
+            .catch(() => {
+              if (slot.value === valToSend) slot.value = undefined;
+            })
+            .finally(() => {
+              slot.inFlight = false;
+              if (slot.inFlightPromise === p) slot.inFlightPromise = null;
+            });
+          slot.inFlightPromise = p;
+          await p;
+        }
+      };
+      if (slot.inFlightPromise || (slot.pendingVal !== undefined && slot.pendingVal !== slot.value)) {
+        sends.push(runSlot());
       }
     });
     if (sends.length) await Promise.all(sends);
@@ -337,7 +387,7 @@ class AdmClientStore {
   async setCustomFnMode(mode) {
     if (this._switchingDevice) return;
     this.customFnMode = mode;
-    this._fnModeSubs.forEach((fn) => fn(this.customFnMode));
+    this._notify(this._fnModeSubs, this.customFnMode);
     await invoke("set_custom_fn_mode", { mode }).catch(() => {});
   }
 
@@ -811,16 +861,18 @@ class AdmClientStore {
     slot.value = valToSend;
     slot.ts = performance.now();
     slot.inFlight = true;
-    invoke("set_param", { path: pToSend, value: valToSend })
+    const req = invoke("set_param", { path: pToSend, value: valToSend })
       .catch(() => {
         if (slot.value === valToSend) slot.value = undefined;
       })
       .finally(() => {
         slot.inFlight = false;
+        if (slot.inFlightPromise === req) slot.inFlightPromise = null;
         if (slot.pendingVal !== undefined) {
           this._pumpSlot(slot);
         }
       });
+    slot.inFlightPromise = req;
   }
 
   async setParam(path, rawValue, opts = null) {

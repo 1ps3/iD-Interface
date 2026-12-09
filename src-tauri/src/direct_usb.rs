@@ -222,8 +222,8 @@ pub fn encode_svf_packet(
         return out;
     }
 
-    let sr = sample_rate as f64;
-    let f = freq_hz.clamp(15.0, sr * 0.45);
+    let sr = (sample_rate as f64).max(1000.0);
+    let f = freq_hz.clamp(15.0, (sr * 0.45).max(15.0));
     let q = q_val.clamp(0.1, 24.0);
     let mut g = (PI * f / sr).tan();
     let mut k = 1.0 / q;
@@ -543,6 +543,33 @@ mod transport {
         Some(list)
     }
 
+    /// Passively check whether the Audient WDM/KS audio driver (`TUSBAUDIO_ENUM\VID_2708...`)
+    /// has finished starting on Windows PnP, without calling `TUSBAUDIO_EnumerateDevices()`.
+    fn passive_is_ks_audio_ready() -> bool {
+        let filter: Vec<u16> = "TUSBAUDIO_ENUM\0".encode_utf16().collect();
+        let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+        let mut len: u32 = 0;
+        let rc = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) };
+        if rc != 0 || len == 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let rc2 = unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), len, flags) };
+        if rc2 != 0 {
+            return false;
+        }
+        for slice in buf.split(|&c| c == 0) {
+            if slice.is_empty() {
+                break;
+            }
+            let inst = String::from_utf16_lossy(slice);
+            if inst.to_ascii_uppercase().contains("VID_2708") {
+                return true;
+            }
+        }
+        false
+    }
+
     type FnEnumerate = unsafe extern "system" fn() -> u32;
     type FnGetCount = unsafe extern "system" fn() -> u32;
     type FnOpenByIdx = unsafe extern "system" fn(u32, *mut usize) -> u32;
@@ -749,6 +776,11 @@ mod transport {
         /// Safe to call while a `TusbDevice` handle IS open (never calls `TUSBAUDIO_EnumerateDevices`).
         pub fn list_devices_passive(&self) -> Option<Vec<UsbDeviceInfo>> {
             passive_scan_mk3_devices()
+        }
+
+        /// True once `audientusbaudio.sys` has brought up its `TUSBAUDIO_ENUM` WDM/KS audio child.
+        pub fn is_audio_driver_ready_passive(&self) -> bool {
+            passive_is_ks_audio_ready()
         }
 
         /// Enumerate connected MK3 interfaces and open the preferred (or deterministic fallback)
@@ -975,7 +1007,7 @@ mod transport {
                     len,
                     buf.as_mut_ptr(),
                     &mut ret,
-                    250,
+                    10_000,
                 )
             };
             if st != 0 {
@@ -992,7 +1024,7 @@ mod transport {
             w_value: u16,
             data: &[u8],
         ) -> Result<(), u32> {
-            self.vendor_out_with_timeout(b_req, entity, w_value, data, 250)
+            self.vendor_out_with_timeout(b_req, entity, w_value, data, 10_000)
         }
 
         pub fn vendor_out_with_timeout(
@@ -1032,14 +1064,24 @@ mod transport {
             if st == 0 && sr > 0 { Some(sr) } else { None }
         }
 
-        /// Verify that the XMOS vendor control endpoint (`EP0`) actually responds to a real USB
-        /// transfer. Never rely on `get_sample_rate()`, which reads the Windows kernel driver's
-        /// cached state even when `EP0` is wedged (`TSTATUS_USBD_STATUS_XACT_ERROR` = `0xEF000011`).
+        /// Verify that the XMOS vendor control endpoint (`EP0`) responds and that the firmware
+        /// has finished its boot sequence (`ENT_SYSTEM cs=0x00 ch=0x00` byte != 0, matching
+        /// Audient Device Manager's init wait loop). Never rely on `get_sample_rate()`, which
+        /// reads the Windows kernel driver's cached state even when `EP0` is wedged (`0xEF000011`).
         pub fn probe_control_ready(&self) -> Result<(), u32> {
-            match self.vendor_in(0x01, 0x04, 0x0A00, 2) {
-                Ok(_) => Ok(()),
-                Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) => Err(st),
-                Err(_) => self.vendor_in(0x01, 0x00, 0x0200, 4).map(|_| ()),
+            match self.vendor_in(0x01, 0x00, 0x0000, 1) {
+                Ok(b) if b.first().copied().unwrap_or(0) != 0 => Ok(()),
+                Ok(_) => Err(0xFFFF_0001), // Firmware still initializing
+                Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030 | 0xEE00_0049) => {
+                    Err(st)
+                }
+                Err(_) => match self.vendor_in(0x01, 0x04, 0x0A00, 2) {
+                    Ok(_) => Ok(()),
+                    Err(st) if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030 | 0xEE00_0049) => {
+                        Err(st)
+                    }
+                    Err(st) => Err(st),
+                },
             }
         }
 
@@ -1240,6 +1282,7 @@ mod transport {
             w_value: u16,
             buf: *const u8,
             len: u16,
+            timeout_ms: u32,
         ) -> c_int;
     }
 
@@ -1344,14 +1387,24 @@ mod transport {
                     model_name
                 },
             };
-            // Verify control endpoint is awake before reporting ready (retry briefly after rapid Cmd+Q relaunch)
+            // Verify control endpoint is awake and firmware has finished booting
+            // (`ENT_SYSTEM cs=0x00 ch=0x00` != 0, matching Audient Device Manager's init loop).
             let mut awake = false;
             for attempt in 0..3 {
-                if dev.vendor_in(0x01, 0x00, 0x0200, 4).is_ok()
-                    || dev.vendor_in(0x01, 0x04, 0x0A00, 2).is_ok()
-                {
-                    awake = true;
-                    break;
+                match dev.vendor_in(0x01, 0x00, 0x0000, 1) {
+                    Ok(b) if b.first().copied().unwrap_or(0) != 0 => {
+                        awake = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if dev.vendor_in(0x01, 0x00, 0x0200, 4).is_ok()
+                            || dev.vendor_in(0x01, 0x04, 0x0A00, 2).is_ok()
+                        {
+                            awake = true;
+                            break;
+                        }
+                    }
                 }
                 if attempt < 2 {
                     std::thread::sleep(std::time::Duration::from_millis(60));
@@ -1418,20 +1471,7 @@ mod transport {
             w_value: u16,
             data: &[u8],
         ) -> Result<(), u32> {
-            let st = unsafe {
-                macos_usb_vendor_out(
-                    self.handle,
-                    b_req,
-                    entity,
-                    w_value,
-                    data.as_ptr(),
-                    data.len() as u16,
-                )
-            };
-            if st != 0 {
-                return Err(st as u32);
-            }
-            Ok(())
+            self.vendor_out_with_timeout(b_req, entity, w_value, data, 1000)
         }
 
         pub fn vendor_out_with_timeout(
@@ -1440,9 +1480,23 @@ mod transport {
             entity: u8,
             w_value: u16,
             data: &[u8],
-            _timeout_ms: u32,
+            timeout_ms: u32,
         ) -> Result<(), u32> {
-            self.vendor_out(b_req, entity, w_value, data)
+            let st = unsafe {
+                macos_usb_vendor_out(
+                    self.handle,
+                    b_req,
+                    entity,
+                    w_value,
+                    data.as_ptr(),
+                    data.len() as u16,
+                    timeout_ms,
+                )
+            };
+            if st != 0 {
+                return Err(st as u32);
+            }
+            Ok(())
         }
 
         pub fn get_sample_rate(&self) -> Option<u32> {
@@ -1595,9 +1649,14 @@ mod transport {
                     }
                 };
                 let dev = TusbDevice { _marker: std::marker::PhantomData, file, model_name: info.model.clone() };
-                if dev.vendor_in(0x01, 0x00, 0x0200, 4).is_err()
-                    && dev.vendor_in(0x01, 0x04, 0x0A00, 2).is_err()
-                {
+                let ready = match dev.vendor_in(0x01, 0x00, 0x0000, 1) {
+                    Ok(b) => b.first().copied().unwrap_or(0) != 0,
+                    Err(_) => {
+                        dev.vendor_in(0x01, 0x00, 0x0200, 4).is_ok()
+                            || dev.vendor_in(0x01, 0x04, 0x0A00, 2).is_ok()
+                    }
+                };
+                if !ready {
                     last_err = format!("Audient {} still initializing", info.model);
                     continue;
                 }
@@ -1633,7 +1692,7 @@ mod transport {
                 w_value,
                 w_index: (entity as u16) << 8,
                 w_length: len,
-                timeout: 250,
+                timeout: 10_000,
                 data: buf.as_mut_ptr() as *mut c_void,
             };
             let ret = unsafe { ioctl(self.file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl) };
@@ -1651,7 +1710,7 @@ mod transport {
             w_value: u16,
             data: &[u8],
         ) -> Result<(), u32> {
-            self.vendor_out_with_timeout(b_req, entity, w_value, data, 250)
+            self.vendor_out_with_timeout(b_req, entity, w_value, data, 10_000)
         }
 
         pub fn vendor_out_with_timeout(
@@ -1833,7 +1892,23 @@ fn lookup_vm(vm_id: i32, opts: &[(i32, &str)]) -> ValueTreeNode {
 }
 
 #[inline]
+pub fn is_fatal_ep0_status(st: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030 | 0xEE00_0049)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = st;
+        false
+    }
+}
+
+#[inline]
 fn pace_ep0_read() {
+    #[cfg(target_os = "windows")]
+    std::thread::sleep(std::time::Duration::from_micros(800));
+    #[cfg(not(target_os = "windows"))]
     std::thread::sleep(std::time::Duration::from_micros(250));
 }
 
@@ -2181,6 +2256,7 @@ fn build_direct_context_inner(
                 .ok()
                 .filter(|b| b.len() >= 4)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .filter(|&sr| sr > 0)
         })
         .unwrap_or(48000);
     pace_ep0_read();
@@ -2685,6 +2761,23 @@ fn build_direct_context_inner(
     let hp1_mute = if hw_get_u8(dev, ENT_OUTPUTS, 0x02, 4, 0) == 1 { 1 } else { 0 };
     let hp1_src_raw = hw_get_u8(dev, ENT_OUTPUTS, 0x00, 4, 0x2B);
     let hp1_src = hw_out_src_to_ui(hp1_src_raw, true);
+    let main_src_raw = hw_get_u8(dev, ENT_OUTPUTS, 0x00, 0, 0x27);
+    let live_main_src = hw_out_src_to_ui(main_src_raw, true);
+    let main_src = if prefer_saved_state && settings.initialized {
+        if settings.main_src != live_main_src {
+            let (c0, c1) = match settings.main_src {
+                0 => (0x27u8, 0x28u8),
+                1 => (0x1Eu8, 0x1Fu8),
+                2 => (0x20u8, 0x21u8),
+                _ => (0x0Au8, 0x0Bu8),
+            };
+            pending_reg_writes.push((ENT_OUTPUTS, 0x0000, vec![c0]));
+            pending_reg_writes.push((ENT_OUTPUTS, 0x0001, vec![c1]));
+        }
+        settings.main_src
+    } else {
+        live_main_src
+    };
     // Hardware-verified ENT_ROOM (0x08) registers:
     //   cs=0x01 ch=0 (u16): bit 1 = RoomTune bypass
     //   cs=0x04 ch=0/1 (i32 Q24.8): Speaker L/R Trim (dB)
@@ -2713,7 +2806,7 @@ fn build_direct_context_inner(
         param_int("Tlkbck", talkback, None, true),                  // 9
         param_int("intTlkBckSrc", settings.talkback_src, Some(10), true), // 10
         param_int("MonoChnl", settings.mono_mode, Some(9), true),   // 11
-        param_int("Src", settings.main_src, Some(8), true),         // 12
+        param_int("Src", main_src, Some(8), true),                  // 12
     ];
 
     // Index 13: HP1 Channel
@@ -3311,9 +3404,13 @@ fn build_direct_context_inner(
 
     // Commit all diffed connect-time register writes strictly AFTER the `0x0C00 = [1]` handshake
     // with retry-on-NAK so hot-plug mixer crosspoints (`Virt 3/4`, etc.) always latch into DSP RAM.
+    // Only abort early on fatal disconnect / wedged-EP0 errors; non-fatal STALLs (e.g. optical on iD1)
+    // must not drop subsequent mixer crosspoints or bus masters.
     for (ent, w_val, payload) in pending_reg_writes {
-        if vendor_out_retry(dev, BREQ_PARAM, ent, w_val, &payload).is_err() {
-            break;
+        if let Err(st) = vendor_out_retry(dev, BREQ_PARAM, ent, w_val, &payload) {
+            if matches!(st, 0xEF00_0005 | 0xEF00_0011 | 0xEF00_0030) {
+                break;
+            }
         }
     }
 
@@ -3379,10 +3476,13 @@ pub fn build_direct_context_for_device(
 
 #[inline]
 fn pace_ep0_write() {
+    #[cfg(target_os = "windows")]
+    std::thread::sleep(std::time::Duration::from_micros(1800));
+    #[cfg(not(target_os = "windows"))]
     std::thread::sleep(std::time::Duration::from_micros(450));
 }
 
-fn resync_bus_crosspoints(dev: &TusbDevice<'_>, ctx: &DirectContext, tree: &ValueTreeNode, bus: u8) {
+fn resync_bus_crosspoints(dev: &TusbDevice<'_>, ctx: &DirectContext, tree: &ValueTreeNode, bus: u8) -> Result<(), u32> {
     let cs_l = bus * 2 + 1;
     let cs_r = bus * 2 + 2;
     let mut srcs: Vec<u8> = ctx
@@ -3405,10 +3505,19 @@ fn resync_bus_crosspoints(dev: &TusbDevice<'_>, ctx: &DirectContext, tree: &Valu
             let ch_solo = tree_i32(tree, &paths.solo, 0) != 0;
             let muted = ch_mute || (any_solo && !ch_solo);
             let (gl, gr) = vol_pan_to_crosspoints(vol, pan, muted);
-            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl));
-            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr));
+            if let Err(st) = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl)) {
+                if is_fatal_ep0_status(st) {
+                    return Err(st);
+                }
+            }
+            if let Err(st) = vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr)) {
+                if is_fatal_ep0_status(st) {
+                    return Err(st);
+                }
+            }
         }
     }
+    Ok(())
 }
 
 /// Build the compact ordered list of mixer `(bus, src)` channels to gently drip-latch after USB
@@ -3431,19 +3540,22 @@ pub fn collect_mixer_relatch_targets(ctx: &DirectContext) -> Vec<(u8, u8)> {
         .collect()
 }
 
-/// Gently latch a small slice (`<= 4` channels) of mixer crosspoints + bus master gain onto
+/// Gently latch a small slice (`<= 2` channels) of mixer crosspoints + bus master gain onto
 /// hardware DSP so XMOS Tile 1's live audio mixer accumulator always matches the UI faders after
 /// Windows WDM stream bring-up without bursting `EP0`.
-pub fn relatch_mixer_slice(dev: &TusbDevice<'_>, ctx: &DirectContext, slice: &[(u8, u8)], include_bus_masters: bool) {
+pub fn relatch_mixer_slice(
+    dev: &TusbDevice<'_>,
+    ctx: &DirectContext,
+    slice: &[(u8, u8)],
+    include_bus_masters: bool,
+) -> Result<(), u32> {
     if include_bus_masters {
         for bus in 0..4u8 {
             if let Some(bv_path) = ctx.bus_vol_paths.get(&bus) {
                 let bv = tree_f64(&ctx.tree, bv_path, 0.0);
                 let q = db_to_q88(bv);
-                if vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q).is_err() {
-                    return;
-                }
-                let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
+                vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q)?;
+                vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q)?;
             }
         }
     }
@@ -3463,13 +3575,10 @@ pub fn relatch_mixer_slice(dev: &TusbDevice<'_>, ctx: &DirectContext, slice: &[(
         let (gl, gr) = vol_pan_to_crosspoints(vol, pan, muted);
         let cs_l = bus * 2 + 1;
         let cs_r = bus * 2 + 2;
-        if vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl)).is_err() {
-            return;
-        }
-        if vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr)).is_err() {
-            return;
-        }
+        vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_l as u16) << 8) | (src as u16), &db_to_q88(gl))?;
+        vendor_out_retry(dev, BREQ_PARAM, ENT_MIXER, ((cs_r as u16) << 8) | (src as u16), &db_to_q88(gr))?;
     }
+    Ok(())
 }
 
 /// Explicitly write all 4 Bus Master volumes (`ENT_BUS_MASTER`) and all mixer crosspoints
@@ -3479,11 +3588,21 @@ pub fn resync_mixer_to_hardware(dev: &TusbDevice<'_>, ctx: &DirectContext) {
         if let Some(bv_path) = ctx.bus_vol_paths.get(&bus) {
             let bv = tree_f64(&ctx.tree, bv_path, 0.0);
             let q = db_to_q88(bv);
-            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q);
-            let _ = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q);
+            if let Err(st) = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2) as u16, &q) {
+                if is_fatal_ep0_status(st) {
+                    return;
+                }
+            }
+            if let Err(st) = vendor_out_retry(dev, BREQ_PARAM, ENT_BUS_MASTER, (bus * 2 + 1) as u16, &q) {
+                if is_fatal_ep0_status(st) {
+                    return;
+                }
+            }
         }
-        resync_bus_crosspoints(dev, ctx, &ctx.tree, bus);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        if resync_bus_crosspoints(dev, ctx, &ctx.tree, bus).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -3509,14 +3628,16 @@ pub fn resync_dsp_to_hardware(dev: &TusbDevice<'_>, ctx: &mut DirectContext, ful
                 push_eq_band_to_hw(dev, ch, 0x06, 0, 3, freq, 0.0, 0.707, false, false, &active_sr);
             }
         }
-        if let Some(pol_p) = dsp.polarity.as_ref() {
-            let pol = tree_i32(&tree_snap, pol_p, 0) != 0;
-            let apf_t = dsp.apf_type.as_ref().map(|p| tree_i32(&tree_snap, p, 11) as u16).unwrap_or(11);
-            if pol || apf_t != 11 {
-                let phase = dsp.apf_phase.as_ref().map(|p| tree_f64(&tree_snap, p, 90.0)).unwrap_or(90.0);
-                let apf_freq = 40.0 * (2.0_f64).powf(phase / 36.0);
-                push_eq_band_to_hw(dev, ch, 0x07, 1, apf_t, apf_freq, 0.0, 0.47, pol, apf_t == 11, &active_sr);
-            }
+        let pol = dsp
+            .polarity
+            .as_ref()
+            .map(|p| tree_i32(&tree_snap, p, 0) != 0)
+            .unwrap_or(false);
+        let apf_t = dsp.apf_type.as_ref().map(|p| tree_i32(&tree_snap, p, 11) as u16).unwrap_or(11);
+        if pol || apf_t != 11 {
+            let phase = dsp.apf_phase.as_ref().map(|p| tree_f64(&tree_snap, p, 90.0)).unwrap_or(90.0);
+            let apf_freq = 40.0 * (2.0_f64).powf(phase / 36.0);
+            push_eq_band_to_hw(dev, ch, 0x07, 1, apf_t, apf_freq, 0.0, 0.47, pol, apf_t == 11, &active_sr);
         }
         if dsp_editable {
             if full_sr_resync {
@@ -3617,11 +3738,20 @@ fn push_eq_band_to_hw(
     hdr[2..4].copy_from_slice(&(freq.round().clamp(15.0, 24000.0) as u16).to_le_bytes());
     hdr[4..6].copy_from_slice(&db_to_q88(gain));
     hdr[6..8].copy_from_slice(&((q.clamp(0.1, 24.0) * 256.0).round() as u16).to_le_bytes());
-    let _ = dev.vendor_out(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), &hdr);
+    if let Err(st) = dev.vendor_out(BREQ_PARAM, ENT_DSP, ((cs as u16) << 8) | (ch as u16), &hdr) {
+        if is_fatal_ep0_status(st) {
+            return;
+        }
+    }
+    pace_ep0_write();
 
     for &sr in rates {
         let pkt = encode_svf_packet(band_idx, sr, ft, freq, gain, q, pol_inv, bypassed);
-        let _ = dev.vendor_out(BREQ_FILTER_COEFF, ENT_DSP, 0x1D00 | (ch as u16), &pkt);
+        if let Err(st) = dev.vendor_out(BREQ_FILTER_COEFF, ENT_DSP, 0x1D00 | (ch as u16), &pkt) {
+            if is_fatal_ep0_status(st) {
+                return;
+            }
+        }
         pace_ep0_write();
     }
 }
@@ -3722,13 +3852,14 @@ pub fn write_param_batch_to_hardware(
                 done_room_ms = true;
             }
             HwBinding::SampleRate => {
-                if let Some(sr) = val.as_i64() {
+                if let Some(sr) = val.as_i64().filter(|&sr| sr > 0) {
                     let want = sr as u32;
                     let ok = dev.set_sample_rate(want).is_ok();
                     if ok {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                         let actual = dev.get_sample_rate().unwrap_or(want);
                         ctx.sample_rate = actual;
+                        ctx.tree = tree.clone();
                         resync_mixer_to_hardware(dev, ctx);
                         resync_dsp_to_hardware(dev, ctx, true);
                         if actual != want {
@@ -3765,9 +3896,10 @@ pub fn write_param_to_hardware(
 
     match binding {
         HwBinding::SampleRate => {
-            if let Some(sr) = value.as_i64() {
+            if let Some(sr) = value.as_i64().filter(|&sr| sr > 0) {
                 if dev.set_sample_rate(sr as u32).is_ok() {
                     ctx.sample_rate = sr as u32;
+                    ctx.tree = tree.clone();
                     std::thread::sleep(std::time::Duration::from_millis(25));
                     resync_mixer_to_hardware(dev, ctx);
                     resync_dsp_to_hardware(dev, ctx, true);
@@ -3807,6 +3939,34 @@ pub fn write_param_to_hardware(
                 let b = if v != 0 { 1 } else { 0 };
                 ctx.last_watched.insert(HwRegKey { entity: ENT_MONITOR, cs, ch: 0 }, b as i32);
                 let _ = dev.vendor_out(BREQ_PARAM, ENT_MONITOR, (cs as u16) << 8, &[b]);
+                if cs == 0x07 {
+                    // Switching Main <-> Alt speakers: clear RoomTune mutes on the outgoing pair
+                    // and apply current RoomTune mute/solo state to the newly active pair.
+                    let prev_base: u16 = if b != 0 { 0 } else { 2 };
+                    let new_base: u16 = if b != 0 { 2 } else { 0 };
+                    let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | prev_base, &[0]);
+                    let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | (prev_base + 1), &[0]);
+                    if let Some(HwBinding::RoomSpkMuteSolo {
+                        l_mute,
+                        l_solo,
+                        r_mute,
+                        r_solo,
+                        ..
+                    }) = ctx
+                        .path_to_hw
+                        .values()
+                        .find(|b| matches!(b, HwBinding::RoomSpkMuteSolo { .. }))
+                    {
+                        let lm = tree_i32(tree, l_mute, 0) != 0;
+                        let ls = tree_i32(tree, l_solo, 0) != 0;
+                        let rm = tree_i32(tree, r_mute, 0) != 0;
+                        let rs = tree_i32(tree, r_solo, 0) != 0;
+                        let eff_mute_l: u8 = if lm || (rs && !ls) { 1 } else { 0 };
+                        let eff_mute_r: u8 = if rm || (ls && !rs) { 1 } else { 0 };
+                        let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | new_base, &[eff_mute_l]);
+                        let _ = dev.vendor_out(BREQ_PARAM, ENT_OUTPUTS, 0x0200 | (new_base + 1), &[eff_mute_r]);
+                    }
+                }
             }
         }
         HwBinding::MonitorQ88(cs) => {
@@ -3978,7 +4138,7 @@ pub fn write_param_to_hardware(
         }
         HwBinding::MixerChannel { bus, src, is_solo } => {
             if is_solo {
-                resync_bus_crosspoints(dev, ctx, tree, bus);
+                let _ = resync_bus_crosspoints(dev, ctx, tree, bus);
             } else if let Some(paths) = ctx.mixer_ch_paths.get(&(bus, src)) {
                 let any_solo = ctx
                     .mixer_ch_paths
@@ -4026,9 +4186,16 @@ pub fn write_param_to_hardware(
         }
         HwBinding::RoomBypass => {
             if let Some(v) = value.as_i64() {
-                let cur = hw_get_u16(dev, ENT_ROOM, 0x01, 0, 0);
-                let next = if v != 0 { cur | 0x02 } else { cur & !0x02 };
-                let _ = dev.vendor_out(BREQ_PARAM, ENT_ROOM, 0x0100, &next.to_le_bytes());
+                if let Some(cur) = dev
+                    .vendor_in(BREQ_PARAM, ENT_ROOM, 0x0100, 2)
+                    .ok()
+                    .filter(|b| b.len() >= 2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .filter(|&raw| raw != 0xFFFF)
+                {
+                    let next = if v != 0 { cur | 0x02 } else { cur & !0x02 };
+                    let _ = dev.vendor_out(BREQ_PARAM, ENT_ROOM, 0x0100, &next.to_le_bytes());
+                }
             }
         }
         HwBinding::RoomProfTrim => {
@@ -4155,6 +4322,7 @@ pub fn poll_watched_front_panel(
                 Err(e) if updates.is_empty() => return Err(e),
                 Err(_) => return Ok(updates),
             };
+            pace_ep0_read();
             let Some(&b) = buf.first() else {
                 continue;
             };
@@ -4190,6 +4358,7 @@ pub fn poll_watched_front_panel(
                 Err(e) if updates.is_empty() => return Err(e),
                 Err(_) => break,
             };
+            pace_ep0_read();
             if buf.len() < len as usize {
                 continue;
             }
@@ -4300,6 +4469,7 @@ pub fn poll_hardware_events(
                             .ok()
                             .filter(|b| b.len() >= 4)
                             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .filter(|&sr| sr > 0)
                     })
                     .unwrap_or(ctx.sample_rate);
                 if live_sr > 0 && live_sr != ctx.sample_rate {

@@ -86,9 +86,10 @@ export function createKnob(container, opts = {}) {
   const gradId = `tiGrad_${++knobUidCounter}`;
 
   let currentVal = defaultValue;
-  let lastActiveVal = defaultValue > min ? defaultValue : -35;
+  let lastActiveVal = defaultValue > min ? defaultValue : min;
   let isDragging = false;
   let dragMoved = false;
+  let dragShiftKey = false;
   let isScrolling = false;
   let lastScrollFine = false;
   let scrollSettleTimer = null;
@@ -279,13 +280,14 @@ export function createKnob(container, opts = {}) {
   knobHit.addEventListener("mousedown", (e) => e.stopPropagation());
 
   knobHit.addEventListener("pointerdown", (e) => {
-    if (disabled) return;
+    if (disabled || e.button !== 0) return;
     e.stopPropagation();
     clearTimeout(scrollSettleTimer);
     scrollSettleTimer = null;
     isScrolling = false;
     isDragging = true;
     dragMoved = false;
+    dragShiftKey = e.shiftKey;
     knobHit.classList.add("dragging");
     dragStartY = e.clientY;
     dragStartVal = currentVal;
@@ -295,6 +297,13 @@ export function createKnob(container, opts = {}) {
 
   knobHit.addEventListener("pointermove", (e) => {
     if (!isDragging || disabled) return;
+    if (e.shiftKey !== dragShiftKey) {
+      dragShiftKey = e.shiftKey;
+      dragStartY = e.clientY;
+      dragStartVal = currentVal;
+      dragStartNorm = toNorm(currentVal);
+      return;
+    }
     const deltaY = dragStartY - e.clientY;
     if (deltaY !== 0) dragMoved = true;
     if (steps) {
@@ -413,6 +422,14 @@ export function createKnob(container, opts = {}) {
     },
     setDisabled(isDisabled) {
       disabled = Boolean(isDisabled);
+      if (disabled) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
+        isScrolling = false;
+        isDragging = false;
+        dragMoved = false;
+        knobHit.classList.remove("dragging");
+      }
       render(currentVal, false);
     },
     setFaded(isFaded) {

@@ -923,19 +923,27 @@ export function createCompactWidget(rootEl, store, invoke) {
       bind(p.globalMute, syncHp);
       syncHp();
 
-      setCtxButton(0, "MUTE", () => p.hp1Mute && store.toggleParam(p.hp1Mute));
+      setCtxButton(0, "MUTE", () => {
+        if (p.globalMute && store.getVal(p.globalMute, 0)) {
+          store.setParam(p.globalMute, 0);
+          if (p.hp1Mute && store.getVal(p.hp1Mute, 0)) store.setParam(p.hp1Mute, 0);
+        } else if (p.hp1Mute) {
+          store.toggleParam(p.hp1Mute);
+        }
+      });
       setCtxButton(1, "MAIN", () => p.hp1Src && store.setParam(p.hp1Src, 0));
       setCtxButton(2, "MIX A", () => p.hp1Src && store.setParam(p.hp1Src, 1));
       setCtxButton(3, "MIX B", () => p.hp1Src && store.setParam(p.hp1Src, 2));
 
       const syncHpBtns = () => {
-        setBtnTone(0, Boolean(store.getVal(p.hp1Mute, 0)), "is-mute");
+        setBtnTone(0, Boolean(store.getVal(p.hp1Mute, 0)) || Boolean(store.getVal(p.globalMute, 0)), "is-mute");
         const src = Number(store.getVal(p.hp1Src, 0));
         setBtnTone(1, src === 0, "is-active");
         setBtnTone(2, src === 1, "is-purple");
         setBtnTone(3, src === 2, "is-active");
       };
       bind(p.hp1Mute, syncHpBtns);
+      bind(p.globalMute, syncHpBtns);
       bind(p.hp1Src, syncHpBtns);
       syncHpBtns();
       return;
@@ -1123,22 +1131,31 @@ export function createCompactWidget(rootEl, store, invoke) {
 
   // --- Store Subscriptions ---
   store.onUiPrefs((prefs) => {
-    if (typeof prefs.compactTarget === "string" && prefs.compactTarget.length > 0) {
+    let needsRebuild = false;
+    if (
+      typeof prefs.compactTarget === "string" &&
+      prefs.compactTarget.length > 0 &&
+      prefs.compactTarget !== savedTarget
+    ) {
       savedTarget = prefs.compactTarget;
       if (getTargets().some((t) => t.id === savedTarget)) {
         activeTarget = savedTarget;
         if (activeTarget.startsWith("mic")) lastMicTarget = activeTarget;
-        rebuild();
+        needsRebuild = true;
       }
     }
     if (typeof prefs.compactWidth === "number" && Number.isFinite(prefs.compactWidth)) {
       preferredWidth = Math.round(Math.max(MIN_W, Math.min(MAX_W, prefs.compactWidth)));
     }
-    if (prefs.compactTheme === "white" || prefs.compactTheme === "tinted" || prefs.compactTheme === "mono") {
+    if (
+      (prefs.compactTheme === "white" || prefs.compactTheme === "tinted" || prefs.compactTheme === "mono") &&
+      prefs.compactTheme !== ledMode
+    ) {
       ledMode = prefs.compactTheme;
-      rebuild();
+      needsRebuild = true;
     }
-    if (typeof prefs.compactWave === "boolean") {
+    if (needsRebuild) rebuild();
+    if (typeof prefs.compactWave === "boolean" && prefs.compactWave !== showWave) {
       showWave = prefs.compactWave;
       syncWaveVisibility();
     }
@@ -1252,8 +1269,9 @@ export function createCompactWidget(rootEl, store, invoke) {
       }
     } else if (activeTarget === "main") {
       const room = mf.room || [];
-      l = room[0] ?? -128;
-      r = room[1] ?? -128;
+      const spk = store.paths.speakerSel ? store.getVal(store.paths.speakerSel, 0) : 0;
+      l = spk === 1 ? (room[2] ?? room[0] ?? -128) : (room[0] ?? -128);
+      r = spk === 1 ? (room[3] ?? room[1] ?? -128) : (room[1] ?? -128);
     } else if (meta.kind === "mic") {
       const an = mf.analogue || [];
       const v = an[meta.meterIdx ?? meta.inCh ?? 0] ?? -128;

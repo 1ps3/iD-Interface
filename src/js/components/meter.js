@@ -371,7 +371,7 @@ export function createStereoMeter(container) {
         st.rmsL <= METER_FLOOR_DB &&
         st.rmsR <= METER_FLOOR_DB;
       const docDs = document.documentElement.dataset;
-      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}`;
+      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}|${window.devicePixelRatio || 1}`;
       if (!isSilent || st.lastIdleKey !== idleKey) {
         drawBarsCanvas(canvas, ctx, [
           { dispDb: st.dispL, peakDb: st.peakL, rmsDb: st.rmsL },
@@ -508,7 +508,7 @@ export function createMonoMeter(container, opts = {}) {
         st.peak <= METER_FLOOR_DB &&
         st.rms <= METER_FLOOR_DB;
       const docDs = document.documentElement.dataset;
-      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}`;
+      const idleKey = `${docDs.theme || ""}|${docDs.lightUi || ""}|${docDs.glassScheme || ""}|${docDs.rms || ""}|${canvas.clientWidth}x${canvas.clientHeight}|${window.devicePixelRatio || 1}`;
       if (!isSilent || st.lastIdleKey !== idleKey) {
         drawBarsCanvas(canvas, ctx, [{ dispDb: st.disp, peakDb: st.peak, rmsDb: st.rms }]);
         st.lastIdleKey = isSilent ? idleKey : "";

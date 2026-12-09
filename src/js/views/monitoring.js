@@ -634,7 +634,7 @@ export function createMonitoringView(container, store) {
       const next = store.getVal(targetPath, 1) ? 0 : 1;
       store.setParam(targetPath, next);
       // In Direct USB mode, RoomTune bypass is a single hardware bit shared across Global/Main/Alt
-      if (store.getActiveDeviceEntry()?.engine !== "adm") {
+      if (store.activeEngine === "direct_usb") {
         [bypsPath, mainBypsPath, altBypsPath].forEach((bp) => {
           if (bp && bp !== targetPath) store.setParam(bp, next);
         });
@@ -1104,7 +1104,8 @@ export function createMonitoringView(container, store) {
       const sel = drawRtEqGraphOnly();
       if (rtEqControls && sel) {
         const isOn = sel.t !== 11;
-        const fLogVal = Math.round(((Math.log10(sel.f) - Math.log10(20)) / (Math.log10(20000) - Math.log10(20))) * 1000);
+        const clampedF = Math.max(20, Math.min(20000, Number.isFinite(sel.f) ? sel.f : 20));
+        const fLogVal = Math.round(((Math.log10(clampedF) - Math.log10(20)) / (Math.log10(20000) - Math.log10(20))) * 1000);
         rtEqControls.innerHTML = `
           <button type="button" class="mini-pill-btn green-active ${isOn ? "active" : ""}" id="rtBandToggle">${isOn ? "BAND ON" : "BYPASSED"}</button>
           <div class="rt-insp-ctrl">

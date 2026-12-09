@@ -24,11 +24,11 @@ Grab the latest build from **[Releases](https://github.com/1ps3/iD-Interface/rel
 | **Windows (portable)** | `id-interface.exe` | No install — just run it |
 | **macOS (Apple Silicon + Intel)** | `iD Interface_x.y.z_universal.dmg` | Drag to Applications |
 | **Linux (Debian / Ubuntu)** | `iD Interface_x.y.z_amd64.deb` | Auto-installs Audient USB `udev` rule |
-| **Linux (AppImage)** | `iD Interface_x.y.z_amd64.AppImage` | Portable — install [99-audient-id.rules](packaging/linux/99-audient-id.rules) for non-root USB |
+| **Linux (AppImage)** | `iD Interface_x.y.z_amd64.AppImage` | Portable — install [70-audient-id.rules](packaging/linux/70-audient-id.rules) for non-root USB |
 
 * **Updates:** Built-in **1-click self-updater** (Windows & macOS) — checks GitHub Releases on launch, shows an **`UPDATE vX.Y.Z`** badge in the top bar (or **Settings → CHECK**), and downloads, installs, and restarts automatically. On Linux, it opens the latest `.AppImage` / `.deb` release download.
 * **macOS first launch:** Builds are not notarized yet, so run `xattr -dr com.apple.quarantine "/Applications/iD Interface.app"` once (or right-click → Open).
-* **Linux AppImage USB permissions:** Copy [packaging/linux/99-audient-id.rules](packaging/linux/99-audient-id.rules) to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger` (the `.deb` package does this automatically).
+* **Linux AppImage USB permissions:** Copy [packaging/linux/70-audient-id.rules](packaging/linux/70-audient-id.rules) to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger` (the `.deb` package does this automatically).
 * **Windows SmartScreen:** Builds are not code-signed yet — click **More info → Run anyway**.
 
 ---

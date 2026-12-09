@@ -71,6 +71,7 @@ document.addEventListener(
     const cur = Number(el.value);
     let next = Math.max(min, Math.min(max, cur + dir * deltaStep));
     next = !e.shiftKey && deltaStep === 1 ? Math.round(next) : Math.round(next * 100) / 100;
+    next = Math.max(min, Math.min(max, next));
     if (next !== cur) {
       el.value = String(next);
       syncSliderFill(el);
